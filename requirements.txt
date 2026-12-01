@@ -463,6 +463,7 @@ cryptography==50.0.1 \
     # via
     #   paramiko
     #   rfc3161-client
+    #   securesystemslib
     #   sigstore
 dnspython==2.9.2 \
     --hash=sha256:af15f7d385a6ae2fb35a796fde2138004c8c42c7389090e2addc83e3b3340fd8
@@ -963,7 +964,6 @@ requests==2.34.2 \
     # via
     #   -r requirements.in
     #   id
-    #   sigstore
 rfc3161-client==1.0.6 \
     --hash=sha256:0b3920334f7334ec3bb9c319d53a5d08cd43b6883f75e2669cfd869cd264d53a \
     --hash=sha256:1671b1be16480ea54c0d36239efd0fb62c13dd572a9865a5e91fea39f1b95303 \
@@ -990,11 +990,13 @@ rfc8785==0.1.4 \
 rich==13.9.4 \
     --hash=sha256:6049d5e6ec054bf2779ab3358186963bac2ea89175919d699e378b99738c2a90
     # via sigstore
-securesystemslib==1.2.0 \
+securesystemslib[crypto]==1.2.0 \
     --hash=sha256:fa63abcb1cf4dba4f2df964f623baa45bc39029980d7a0a2119d90731942afc6
-    # via tuf
-sigstore==4.5.1 \
-    --hash=sha256:02e000197b34980f1d382741d6f83c2fecbcef7debf7304f36a5253f3c892cd9
+    # via
+    #   sigstore
+    #   tuf
+sigstore==4.6.0 \
+    --hash=sha256:df10bc2b87b821df0922405377305b875894e6ce6007175b3eddb3bcc9b23cfa
     # via -r requirements.in
 sigstore-models==0.0.6 \
     --hash=sha256:5201a68f4d7d0f8bec1e2f4378eb646b084c52609a4e31db8c385095fff68b2e
@@ -1021,6 +1023,7 @@ urllib3==2.8.0 \
     --hash=sha256:0cf3cae568d36aa9576b28dfb35f11328f1cb974ca7647d9475ebb86c75ac6e3
     # via
     #   requests
+    #   sigstore
     #   tuf
 yarl==1.25.1 \
     --hash=sha256:0136d640dfa9b0523853e411430a99f8a91eca85774c6420285a33b755bc6de3 \
