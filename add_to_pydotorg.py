@@ -76,7 +76,15 @@ download_root = "https://www.python.org/ftp/python/"
 tag_cre = re.compile(r"(\d+)(?:\.(\d+)(?:\.(\d+))?)?(?:([ab]|rc)(\d+))?$")
 
 http = urllib3.PoolManager(
-    headers={"Authorization": f"ApiKey {auth_info}", "Content-Type": "application/json"}
+    headers={
+        "Authorization": f"ApiKey {auth_info}",
+        "Content-Type": "application/json",
+    },
+    # Don't retry: if a DELETE succeeds but its response is lost,
+    # a retry would get a 404 and hide the dropped connection.
+    retries=urllib3.Retry(
+        connect=0, read=False, other=0, respect_retry_after_header=False
+    ),
 )
 
 github_oidc_provider = "https://github.com/login/oauth"
