@@ -4,7 +4,7 @@ mypy==2.4.1
 pyfakefs
 pytest
 pytest-mock
-python-gnupg  # untyped :(
 sigstore==4.6.0
 types-paramiko
+types-python-gnupg
 urllib3>=2
