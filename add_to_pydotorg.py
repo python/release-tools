@@ -315,7 +315,7 @@ def post_object(base_url: str, objtype: str, datadict: dict[str, Any]) -> int:
         messages = [f"Creating {objtype} failed: {resp.status}"]
         try:
             info = json.loads(resp.data)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, UnicodeDecodeError):
             pass
         else:
             if isinstance(info, dict):
