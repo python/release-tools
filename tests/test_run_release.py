@@ -285,6 +285,77 @@ def test_update_whatsnew_toctree(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
+    ["version", "post_315", "msi"],
+    [
+        ("3.13.12", "false", "false"),
+        ("3.14.3", "false", "true"),
+        ("3.15.0b1", "true", "true"),
+        ("3.16.0a1", "true", "false"),
+    ],
+)
+def test_windows_build_parameters(version: str, post_315: str, msi: str) -> None:
+    # Act
+    parameters = run_release.windows_build_parameters(Tag(version), "hugovk", "abc123")
+
+    # Assert
+    assert parameters == {
+        "GitRemote": "(Other)",
+        "GitRemote_Other": "hugovk",
+        "SourceTag": f"v{version}",
+        "SourceCommit": "abc123",
+        "DoPublish": "true",
+        "Post315OutputDir": post_315,
+        "DoTailCalling": post_315,
+        "DoMSI": msi,
+    }
+
+
+@pytest.mark.parametrize(
+    ["use_api", "expected_id", "expected_output"],
+    [
+        ("yes", 12345, "buildId=12345&view=results"),
+        ("no", None, "Click:\t'Run pipeline'"),
+    ],
+)
+def test_start_windows_build(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    use_api: str,
+    expected_id: int | None,
+    expected_output: str,
+) -> None:
+    # Arrange
+    db = {
+        "release": Tag("3.15.0b1"),
+        "security_release": False,
+        "git_repo": Path("cpython"),
+    }
+    monkeypatch.setattr(run_release, "get_commit_sha", lambda *_: "abc123")
+    monkeypatch.setattr(
+        run_release,
+        "get_origin_remote_url",
+        lambda _: "https://github.com/hugovk/cpython.git",
+    )
+    start = Mock(return_value=12345)
+    monkeypatch.setattr(run_release, "start_windows_build_via_api", start)
+
+    # Act
+    with fake_answers(monkeypatch, [use_api, "yes"]):
+        run_release.start_windows_build(cast(ReleaseShelf, db))
+
+    # Assert
+    assert db["windows_build_id"] == expected_id
+    assert start.called == (use_api == "yes")
+    assert expected_output in capsys.readouterr().out
+
+    # The build ID is passed on to the platform release managers
+    with fake_answers(monkeypatch, ["yes"]):
+        run_release.send_email_to_platform_release_managers(cast(ReleaseShelf, db))
+    expected = expected_id or "[ENTER-BUILD-ID-HERE]"
+    assert f"buildId={expected}&view=results" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
     "task",
     [
         run_release.start_windows_build,
