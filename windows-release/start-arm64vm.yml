@@ -1,9 +1,9 @@
 parameters:
   DoARM64: false
   DoPGOARM64: false
-  ServiceConnection: "Steve's VM"
-  ResourceGroup: 'pythonarm64'
-  VMName: 'pythonarm64'
+  ServiceConnection: 'cpython-arm64-pgo'
+  ResourceGroup: 'cpython-arm64-pgo'
+  VMName: 'pgo-arm64'
 
 jobs:
 # Only include the job if we need the VM, which means ARM64 PGO.
@@ -45,5 +45,5 @@ jobs:
           if ($?) {
             Write-Host "Successfully started ARM64 VM. Check $u for running status."
           } else {
-            Write-Host "##[warning]Failed to start ARM64 VM. Check $u in case it is already active, or ping Steve."
+            Write-Host "##[warning]Failed to start ARM64 VM. Check $u in case it is already active, or ping Savannah."
           }
