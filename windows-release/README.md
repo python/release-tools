@@ -67,12 +67,13 @@ It's only more complicated to verify that it was signed _specifically_ with our 
 ## Auto-start ARM64 VM
 
 Until Azure Pipelines offers ARM64 machines as standard, we use a custom VM to run PGO profiling.
-This VM is hosted on Steve's subscription and is automatically launched by the start-arm64vm.yml stage.
+This VM is hosted on Savannah's subscription and is automatically launched by the start-arm64vm.yml stage.
 
 To replicate the configuration for a new subscription or VM, here are the steps:
 
 * Visit https://dev.azure.com/Python/cpython/_settings/adminservices to update/create an
   Azure Resource Manager connection using Workload Identity Federation (a.k.a. OIDC).
+  Under **Security** → **Pipeline permissions**, grant `Windows-Release` access to the connection.
 * Create two custom roles in your Azure Subscription. The full JSON for each role is below,
   and can be uploaded to the Azure Portal as a starting point for the role.
 * Assign the "VM Restarter" role to the service principal/account used for WIF *on the resource group*
@@ -84,6 +85,7 @@ To replicate the configuration for a new subscription or VM, here are the steps:
 * Visit https://dev.azure.com/Python/_usersSettings/tokens to create a PAT with "Agent Pools (Read & manage)"
   scope and paste it into the VM's config script when prompted.
 * Give "Windows ARM64" as the pool name; any (unique) agent name is okay.
+* Set `ServiceConnection`, `ResourceGroup`, and `VMName` in [start-arm64vm.yml](start-arm64vm.yml).
 * Ensure Git is installed on the VM and you're ready to run.
 
 The VM Restarter role (manually set the assignable scopes to your subscription after uploading to the portal):
@@ -97,6 +99,7 @@ The VM Restarter role (manually set the assignable scopes to your subscription a
         "permissions": [
             {
                 "actions": [
+                    "Microsoft.Resources/subscriptions/resourceGroups/read",
                     "Microsoft.Compute/virtualMachines/read",
                     "Microsoft.Compute/virtualMachines/start/action",
                     "Microsoft.Compute/virtualMachines/powerOff/action",
