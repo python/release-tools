@@ -6,7 +6,7 @@ from collections.abc import Iterator
 from contextlib import nullcontext as does_not_raise
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
@@ -336,3 +336,44 @@ def test_wait_until_all_files_are_in_folder_windows(
 
     assert ftp_client.listdir.call_count == 2
     sleep.assert_called_once_with(1)
+
+
+def test_purge_the_cdn_purges_all_release_files_recursively(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Arrange
+    def entry(filename: str, mode: int) -> Mock:
+        attr = Mock()
+        attr.filename = filename
+        attr.st_mode = mode
+        return attr
+
+    destination = "/srv/www.python.org/ftp/python/3.15.3/"
+    listings = {
+        destination: [
+            entry("python-3.15.3-macos11.pkg", 0o100664),
+            entry("amd64", 0o040775),
+        ],
+        f"{destination}amd64/": [entry("core.msi", 0o100664)],
+    }
+    client = MagicMock()
+    client.__enter__.return_value = client
+    ftp_client = client.open_sftp.return_value.__enter__.return_value
+    ftp_client.listdir_attr.side_effect = listings.__getitem__
+    monkeypatch.setattr("run_release.paramiko.SSHClient", lambda: client)
+    urlopen = Mock(return_value=Mock(code=200))
+    monkeypatch.setattr("run_release.urllib.request.urlopen", urlopen)
+    db = {"release": Tag("3.15.3"), "ssh_user": "release-manager", "ssh_key": None}
+
+    # Act
+    run_release.purge_the_cdn(cast(ReleaseShelf, db))
+
+    # Assert
+    root = "https://www.python.org/ftp/python/3.15.3/"
+    purged = {call.args[0].full_url for call in urlopen.call_args_list}
+    assert purged >= {
+        root,
+        f"{root}python-3.15.3-macos11.pkg",
+        f"{root}amd64/",
+        f"{root}amd64/core.msi",
+    }
