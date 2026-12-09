@@ -31,6 +31,7 @@ import gnupg
 import paramiko
 import sigstore.models
 import sigstore.oidc
+import urllib3
 from alive_progress import alive_bar
 
 import release as release_mod
@@ -967,6 +968,57 @@ def start_build_release(db: ReleaseShelf) -> None:
     print()
 
 
+WINDOWS_BUILD_RUNS_API = (
+    "https://dev.azure.com/Python/cpython/_apis/pipelines/21/runs?api-version=7.1"
+)
+WINDOWS_BUILD_RESULTS_URL = "https://dev.azure.com/Python/cpython/_build/results?buildId={build_id}&view=results"
+
+
+def windows_build_parameters(
+    release: Tag, git_remote: str, commit_sha: str
+) -> dict[str, str]:
+    """Parameters for windows-release/azure-pipelines.yml"""
+    version = (release.major, release.minor)
+    return {
+        # The named remotes are a fixed list, "(Other)" accepts any owner
+        "GitRemote": "(Other)",
+        "GitRemote_Other": git_remote,
+        "SourceTag": release.gitname,
+        "SourceCommit": commit_sha,
+        "DoPublish": "true",
+        # Version-specific build options
+        "Post315OutputDir": str(version >= (3, 15)).lower(),
+        "DoTailCalling": str(version >= (3, 15)).lower(),
+        "DoMSI": str(version in ((3, 14), (3, 15))).lower(),
+    }
+
+
+def start_windows_build_via_api(parameters: dict[str, str]) -> int:
+    """Start the Windows build on Azure Pipelines and return its build ID."""
+    token = os.getenv("AZURE_DEVOPS_EXT_PAT") or getpass.getpass(
+        "Azure DevOps personal access token (scope: Build 'Read & execute'): "
+    )
+    response = urllib3.request(
+        "POST",
+        WINDOWS_BUILD_RUNS_API,
+        headers=urllib3.make_headers(basic_auth=f":{token}"),
+        json={
+            "resources": {"repositories": {"self": {"refName": "refs/heads/main"}}},
+            "templateParameters": parameters,
+        },
+        # Don't retry: a retried POST could start a second build
+        retries=False,
+        timeout=30,
+    )
+    # A bad token gets a 203 and an HTML sign-in page rather than a 401
+    if response.status != 200:
+        raise ReleaseException(
+            f"Failed to start the Windows build: HTTP {response.status}\n"
+            f"{response.data[:500].decode(errors='replace')}"
+        )
+    return int(response.json()["id"])
+
+
 def start_windows_build(db: ReleaseShelf) -> None:
     # Security releases are source-only: no installers are built for Windows
     # or macOS, so there is no Windows build to start.
@@ -1001,6 +1053,18 @@ def start_windows_build(db: ReleaseShelf) -> None:
     print("Click:\t'Next: Resources'")
     print("Click:\t'Run'")
     print()
+
+    db["windows_build_id"] = None
+    if ask_question("Or do you want to start it using the Azure Pipelines API?"):
+        build_id = start_windows_build_via_api(
+            windows_build_parameters(
+                db["release"], origin_remote_github_owner, commit_sha
+            )
+        )
+        db["windows_build_id"] = build_id
+        print(f"Started: {WINDOWS_BUILD_RESULTS_URL.format(build_id=build_id)}")
+        print()
+
     print("On the run summary page, select '...' > 'Retain' to preserve the run.")
     print()
 
@@ -1029,8 +1093,9 @@ def send_email_to_platform_release_managers(db: ReleaseShelf) -> None:
     print(
         "build-release workflow: https://github.com/python/release-tools/actions/runs/[ENTER-RUN-ID-HERE]"
     )
+    windows_build_id = db.get("windows_build_id") or "[ENTER-BUILD-ID-HERE]"
     print(
-        "Windows build: https://dev.azure.com/Python/cpython/_build/results?buildId=[ENTER-BUILD-ID-HERE]&view=results"
+        "Windows build: " + WINDOWS_BUILD_RESULTS_URL.format(build_id=windows_build_id)
     )
     print()
 
@@ -1426,7 +1491,7 @@ def main() -> None:
     parser.add_argument(
         "--auth-key",
         dest="auth_key",
-        help="API key for python.org in the form 'USER:API_KEY'",
+        help="API key for python.org in the form `USER:API_KEY` (default: `$AUTH_INFO`)",
         type=_api_key,
     )
     parser.add_argument(
