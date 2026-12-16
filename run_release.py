@@ -990,6 +990,7 @@ def windows_build_parameters(
         "Post315OutputDir": str(version >= (3, 15)).lower(),
         "DoTailCalling": str(version >= (3, 15)).lower(),
         "DoMSI": str(version in ((3, 14), (3, 15))).lower(),
+        "DoJIT": str(version in ((3, 14), (3, 15))).lower(),
     }
 
 

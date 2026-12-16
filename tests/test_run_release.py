@@ -285,7 +285,7 @@ def test_update_whatsnew_toctree(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ["version", "post_315", "msi"],
+    ["version", "post_315", "msi_jit"],
     [
         ("3.13.12", "false", "false"),
         ("3.14.3", "false", "true"),
@@ -293,7 +293,7 @@ def test_update_whatsnew_toctree(tmp_path: Path) -> None:
         ("3.16.0a1", "true", "false"),
     ],
 )
-def test_windows_build_parameters(version: str, post_315: str, msi: str) -> None:
+def test_windows_build_parameters(version: str, post_315: str, msi_jit: str) -> None:
     # Act
     parameters = run_release.windows_build_parameters(Tag(version), "hugovk", "abc123")
 
@@ -306,7 +306,8 @@ def test_windows_build_parameters(version: str, post_315: str, msi: str) -> None
         "DoPublish": "true",
         "Post315OutputDir": post_315,
         "DoTailCalling": post_315,
-        "DoMSI": msi,
+        "DoMSI": msi_jit,
+        "DoJIT": msi_jit,
     }
 
 
