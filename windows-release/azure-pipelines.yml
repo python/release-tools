@@ -60,13 +60,13 @@ parameters:
   displayName: "Produce EXE/MSI installer (3.14, 3.15)"
   type: boolean
   default: true
+- name: DoJIT
+  displayName: "Build the JIT compiler (3.14, 3.15)"
+  type: boolean
+  default: true
 
 # Stable version options
 # The default option matches what we use for all currently releasing versions.
-- name: DoJIT
-  displayName: "Build the JIT compiler"
-  type: boolean
-  default: true
 - name: DoFreethreaded
   displayName: "Include free-threaded builds"
   type: boolean
