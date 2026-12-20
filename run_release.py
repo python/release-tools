@@ -8,80 +8,62 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import builtins
 import contextlib
 import functools
 import getpass
 import json
 import os
-import pathlib
 import re
 import shelve
+import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
-from dataclasses import dataclass
-from shelve import DbfilenameShelf
-from typing import Any, Callable, Generator, Iterator
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any, cast
 
 import aiohttp
 import gnupg
 import paramiko
+import sigstore.models
 import sigstore.oidc
 from alive_progress import alive_bar
 
 import release as release_mod
 import sbom
-from buildbotapi import BuildBotAPI, Builder
+import update_version_next
+from buildbotapi import STALE_BUILDER_DAYS, BuildBotAPI, Builder
+from release import ReleaseShelf, Tag, Task, ask_question
 
-API_KEY_REGEXP = re.compile(r"(?P<major>\w+):(?P<minor>\w+)")
-
-
+BLURB_MIN_VERSION = (2, 3)
+SIGSTORE_MIN_VERSION = (4, 0)
+BLURB_VERSION_PATTERN = r"^blurb version ([0-9.]+)"
+SIGSTORE_VERSION_PATTERN = r"^sigstore ([0-9.]+)"
+API_KEY_REGEXP = re.compile(r"(?P<user>\w+):(?P<key>\w+)")
 RELEASE_REGEXP = re.compile(
     r"(?P<major>\d+)\.(?P<minor>\d+)\.(?P<patch>\d+)\.?(?P<extra>.*)?"
 )
-
 DOWNLOADS_SERVER = "downloads.nyc1.psf.io"
 DOCS_SERVER = "docs.nyc1.psf.io"
 
 WHATS_NEW_TEMPLATE = """
-****************************
-  What's New In Python {version}
-****************************
+*****************************
+  What's new in Python {version}
+*****************************
 
 :Editor: TBD
 
 .. Rules for maintenance:
 
-   * Anyone can add text to this document.  Do not spend very much time
-   on the wording of your changes, because your text will probably
-   get rewritten to some degree.
-
-   * The maintainer will go through Misc/NEWS periodically and add
-   changes; it's therefore more important to add your changes to
-   Misc/NEWS than to this file.
-
    * This is not a complete list of every single change; completeness
-   is the purpose of Misc/NEWS.  Some changes I consider too small
-   or esoteric to include.  If such a change is added to the text,
-   I'll just remove it.  (This is another reason you shouldn't spend
-   too much time on writing your addition.)
+   is the purpose of Misc/NEWS.  The editor may remove changes they
+   consider too small or esoteric to include.
 
-   * If you want to draw your new text to the attention of the
-   maintainer, add 'XXX' to the beginning of the paragraph or
-   section.
-
-   * It's OK to just add a fragmentary note about a change.  For
-   example: "XXX Describe the transmogrify() function added to the
-   socket module."  The maintainer will research the change and
-   write the necessary text.
-
-   * You can comment out your additions if you like, but it's not
-   necessary (especially when a final release is some months away).
-
-   * Credit the author of a patch or bugfix.   Just the name is
+   * Credit the author of a patch or bugfix.  Just the name is
    sufficient; the e-mail address isn't necessary.
 
    * It's helpful to add the issue number as a comment:
@@ -89,9 +71,6 @@ WHATS_NEW_TEMPLATE = """
    XXX Describe the transmogrify() function added to the socket
    module.
    (Contributed by P.Y. Developer in :gh:`12345`.)
-
-   This saves the maintainer the effort of going through the VCS log
-   when researching a change.
 
 This article explains the new features in Python {version}, compared to {prev_version}.
 
@@ -104,8 +83,8 @@ For full details, see the :ref:`changelog <changelog>`.
    so it's worth checking back even after reading earlier versions.
 
 
-Summary -- Release highlights
-=============================
+Summary --- release highlights
+==============================
 
 .. This section singles out the most important changes in Python {version}.
    Brevity is key.
@@ -114,41 +93,66 @@ Summary -- Release highlights
 .. PEP-sized items next.
 
 
-
-New Features
+New features
 ============
 
 
-
-Other Language Changes
+Other language changes
 ======================
 
 
-
-New Modules
+New modules
 ===========
 
 * None yet.
 
 
-Improved Modules
+Improved modules
 ================
+
+module_name
+-----------
+
+* TODO
+
+.. Add improved modules above alphabetically, not here at the end.
 
 
 Optimizations
 =============
 
+module_name
+-----------
 
-
-
-Deprecated
-==========
-
+* TODO
 
 
 Removed
 =======
 
+module_name
+-----------
+
+* TODO
+
+.. Add removals above alphabetically, not here at the end.
+
+
+Deprecated
+==========
+
+New deprecations
+----------------
+
+* module_name:
+  TODO
+
+.. Add deprecations above alphabetically, not here at the end.
+
+
+.. TODO .. include:: ../deprecations/pending-removal-in-3.xx.rst
+
+.. include:: ../deprecations/pending-removal-in-future.rst
 
 
 Porting to Python {version}
@@ -158,35 +162,36 @@ This section lists previously described changes and other bugfixes
 that may require changes to your code.
 
 
-Build Changes
+Build changes
 =============
 
 
-C API Changes
+C API changes
 =============
 
-New Features
+New features
 ------------
+
+* TODO
+
 
 Porting to Python {version}
 ----------------------
 
-Deprecated
-----------
+* TODO
 
-Removed
--------
 
+Deprecated C APIs
+-----------------
+
+* TODO
+
+.. Add C API deprecations above alphabetically, not here at the end.
+
+
+Removed C APIs
+--------------
 """
-
-
-@dataclass
-class Task:
-    function: Callable[[DbfilenameShelf], None]
-    description: str
-
-    def __call__(self, db: DbfilenameShelf) -> Any:
-        return getattr(self, "function")(db)
 
 
 class ReleaseException(Exception):
@@ -198,20 +203,22 @@ class ReleaseDriver:
         self,
         tasks: list[Task],
         *,
-        release_tag: release_mod.Tag,
+        release_tag: Tag,
         git_repo: str,
         api_key: str,
         ssh_user: str,
+        sign_gpg: bool,
+        ssh_key: str | None = None,
         first_state: Task | None = None,
     ) -> None:
         self.tasks = tasks
-        dbfile = pathlib.Path.home() / ".python_release"
-        self.db = shelve.open(str(dbfile), "c")
+        dbfile = Path.home() / f".python_release-{release_tag}"
+        self.db: ReleaseShelf = cast(ReleaseShelf, shelve.open(str(dbfile), "c"))
         if not self.db.get("finished"):
             self.db["finished"] = False
         else:
             self.db.close()
-            self.db = shelve.open(str(dbfile), "n")
+            self.db = cast(ReleaseShelf, shelve.open(str(dbfile), "n"))
 
         self.current_task: Task | None = first_state
         self.completed_tasks = self.db.get("completed_tasks", [])
@@ -219,14 +226,19 @@ class ReleaseDriver:
         if self.db.get("gpg_key"):
             os.environ["GPG_KEY_FOR_RELEASE"] = self.db["gpg_key"]
         if not self.db.get("git_repo"):
-            self.db["git_repo"] = pathlib.Path(git_repo)
+            self.db["git_repo"] = Path(git_repo)
         if not self.db.get("auth_info"):
             self.db["auth_info"] = api_key
         if not self.db.get("ssh_user"):
             self.db["ssh_user"] = ssh_user
-
+        if not self.db.get("ssh_key"):
+            self.db["ssh_key"] = ssh_key
+        if not self.db.get("sign_gpg"):
+            self.db["sign_gpg"] = sign_gpg
         if not self.db.get("release"):
             self.db["release"] = release_tag
+        if not self.db.get("security_release"):
+            self.db["security_release"] = self.db["release"].is_security_release
 
         print("Release data: ")
         print(f"- Branch: {release_tag.branch}")
@@ -234,7 +246,9 @@ class ReleaseDriver:
         print(f"- Normalized release tag: {release_tag.normalized()}")
         print(f"- Git repo: {self.db['git_repo']}")
         print(f"- SSH username: {self.db['ssh_user']}")
-        print(f"- python.org API key : {self.db['auth_info']}")
+        print(f"- SSH key: {self.db['ssh_key'] or 'Default'}")
+        print(f"- Sign with GPG: {self.db['sign_gpg']}")
+        print(f"- Security release: {self.db['security_release']}")
         print()
 
     def checkpoint(self) -> None:
@@ -260,49 +274,27 @@ class ReleaseDriver:
         print(f"Congratulations, Python {self.db['release']} is released 🎉🎉🎉")
 
 
-def ask_question(question: str) -> bool:
-    answer = ""
-    print(question)
-    while answer not in ("yes", "no"):
-        answer = input("Enter yes or no: ")
-        if answer == "yes":
-            return True
-        elif answer == "no":
-            return False
-        else:
-            print("Please enter yes or no.")
-    return True
-
-
 @contextlib.contextmanager
-def cd(path: str) -> Iterator[None]:
+def cd(path: Path) -> Iterator[None]:
     current_path = os.getcwd()
     os.chdir(path)
     yield
     os.chdir(current_path)
 
 
-@contextlib.contextmanager
-def supress_print() -> Generator[None, None, None]:
-    print_func = builtins.print
-    builtins.print = lambda *args, **kwargs: None
-    yield
-    builtins.print = print_func
-
-
-def check_tool(db: DbfilenameShelf, tool: str) -> None:
+def check_tool(db: ReleaseShelf, tool: str) -> None:
     if shutil.which(tool) is None:
         raise ReleaseException(f"{tool} is not available")
 
 
+check_gh = functools.partial(check_tool, tool="gh")
 check_git = functools.partial(check_tool, tool="git")
 check_make = functools.partial(check_tool, tool="make")
-check_blurb = functools.partial(check_tool, tool="blurb")
 check_autoconf = functools.partial(check_tool, tool="autoconf")
 check_docker = functools.partial(check_tool, tool="docker")
 
 
-def check_gpg_keys(db: DbfilenameShelf) -> None:
+def check_gpg_keys(db: ReleaseShelf) -> None:
     pg = gnupg.GPG()
     keys = pg.list_keys(secret=True)
     if not keys:
@@ -323,21 +315,61 @@ def check_gpg_keys(db: DbfilenameShelf) -> None:
     os.environ["GPG_KEY_FOR_RELEASE"] = db["gpg_key"]
 
 
-def check_ssh_connection(db: DbfilenameShelf) -> None:
+def check_ssh_connection(db: ReleaseShelf) -> None:
     client = paramiko.SSHClient()
     client.load_system_host_keys()
-    client.set_missing_host_key_policy(paramiko.WarningPolicy)
-    client.connect(DOWNLOADS_SERVER, port=22, username=db["ssh_user"])
+    client.set_missing_host_key_policy(paramiko.RejectPolicy)
+    client.connect(
+        DOWNLOADS_SERVER, port=22, username=db["ssh_user"], key_filename=db["ssh_key"]
+    )
     client.exec_command("pwd")
-    client.connect(DOCS_SERVER, port=22, username=db["ssh_user"])
+    client.connect(
+        DOCS_SERVER, port=22, username=db["ssh_user"], key_filename=db["ssh_key"]
+    )
     client.exec_command("pwd")
 
 
-def check_buildbots(db: DbfilenameShelf) -> None:
-    async def _check() -> set[Builder]:
+def check_sigstore_client(db: ReleaseShelf) -> None:
+    client = paramiko.SSHClient()
+    client.load_system_host_keys()
+    client.set_missing_host_key_policy(paramiko.RejectPolicy)
+    client.connect(
+        DOWNLOADS_SERVER, port=22, username=db["ssh_user"], key_filename=db["ssh_key"]
+    )
+    _, stdout, _ = client.exec_command("python3 -m sigstore --version")
+    sigstore_version = stdout.read(1000).decode()
+    check_tool_version(
+        "sigstore", sigstore_version, SIGSTORE_VERSION_PATTERN, SIGSTORE_MIN_VERSION
+    )
+
+
+def check_blurb(db: ReleaseShelf) -> None:
+    check_tool(db, tool="blurb")
+    blurb_version = subprocess.check_output(["blurb", "--version"], text=True)
+    check_tool_version("blurb", blurb_version, BLURB_VERSION_PATTERN, BLURB_MIN_VERSION)
+
+
+def check_tool_version(
+    tool: str, version: str, pattern: str, minimum: tuple[int, ...]
+) -> None:
+    if version_match := re.search(pattern, version):
+        version_tuple = tuple(int(part) for part in version_match.group(1).split("."))
+        if version_tuple >= minimum:
+            # good version
+            return
+
+    expected = ".".join(str(part) for part in minimum)
+    raise ReleaseException(
+        f"{tool} version not detected or not valid. "
+        f"Expecting >= {expected}, got: {version}"
+    )
+
+
+def check_buildbots(db: ReleaseShelf) -> None:
+    async def _check() -> tuple[set[Builder], int]:
         async def _get_builder_status(
             buildbot_api: BuildBotAPI, the_builder: Builder
-        ) -> tuple[Builder, bool]:
+        ) -> tuple[Builder, bool | None]:
             return the_builder, await buildbot_api.is_builder_failing_currently(
                 the_builder
             )
@@ -360,23 +392,37 @@ def check_buildbots(db: DbfilenameShelf) -> None:
                     for the_builder in stable_builders.values()
                 ]
             )
-            return {the_builder for (the_builder, is_failing) in builders if is_failing}
+            stale_count = sum(is_failing is None for _, is_failing in builders)
+            return {
+                the_builder for (the_builder, is_failing) in builders if is_failing
+            }, stale_count
 
-    failing_builders = asyncio.run(_check())
+    failing_builders, stale_count = asyncio.run(_check())
+    if stale_count:
+        print(
+            f"Ignoring {stale_count} stale builder{'' if stale_count == 1 else 's'}"
+            f" (no builds in the last {STALE_BUILDER_DAYS} days)"
+        )
+
     if not failing_builders:
         return
+
     print()
     print("The following buildbots are failing:")
     for builder in failing_builders:
         print(f"- {builder.name}")
     print()
-    print("Check https://buildbot.python.org/all/#/release_status for more information")
+    print("Check https://buildbot.python.org/release_status for more information")
     print()
     if not ask_question("Do you want to continue even if these builders are failing?"):
         raise ReleaseException("Buildbots are failing!")
 
 
-def run_blurb_release(db: DbfilenameShelf) -> None:
+def check_docker_running(db: ReleaseShelf) -> None:
+    subprocess.check_call(["docker", "container", "ls"])
+
+
+def run_blurb_release(db: ReleaseShelf) -> None:
     subprocess.check_call(["blurb", "release", str(db["release"])], cwd=db["git_repo"])
     subprocess.check_call(
         ["git", "commit", "-m", f"Python {db['release']}"],
@@ -384,35 +430,114 @@ def run_blurb_release(db: DbfilenameShelf) -> None:
     )
 
 
-def check_cpython_repo_is_clean(db: DbfilenameShelf) -> None:
+def check_cpython_repo_branch(db: ReleaseShelf) -> None:
+    current_branch = subprocess.check_output(
+        shlex.split("git branch --show-current"), text=True, cwd=db["git_repo"]
+    ).strip()
+    expected_branch = db["release"].branch
+    if current_branch != expected_branch:
+        raise ReleaseException(
+            f"CPython repository is on {current_branch} branch, "
+            f"expected {expected_branch}"
+        )
+
+
+def check_cpython_repo_age(db: ReleaseShelf) -> None:
+    # %ct = committer date, UNIX timestamp (for example, "1768300016")
+    timestamp = subprocess.check_output(
+        shlex.split('git log -1 --format="%ct"'), text=True, cwd=db["git_repo"]
+    ).strip()
+    age_seconds = time.time() - int(timestamp.strip())
+    is_old = age_seconds > 86400  # 1 day
+
+    # cr = committer date, relative (for example, "3 days ago")
+    out = subprocess.check_output(
+        shlex.split('git log -1 --format="%cr"'), text=True, cwd=db["git_repo"]
+    )
+    print(f"Last CPython commit was {out.strip()}")
+
+    if is_old and not ask_question("Continue with old repo?"):
+        raise ReleaseException("CPython repository is old")
+
+
+def check_cpython_repo_is_clean(db: ReleaseShelf) -> None:
     if subprocess.check_output(["git", "status", "--porcelain"], cwd=db["git_repo"]):
         raise ReleaseException("Git repository is not clean")
 
 
-def preapre_temporary_branch(db: DbfilenameShelf) -> None:
+def check_magic_number(db: ReleaseShelf) -> None:
+    release_tag = db["release"]
+    if release_tag.is_final or release_tag.is_release_candidate:
+
+        def out(msg: str) -> None:
+            raise ReleaseException(msg)
+
+    else:
+
+        def out(msg: str) -> None:
+            print("warning:", msg, file=sys.stderr, flush=True)
+
+    def get_magic(source: Path, regex: re.Pattern[str]) -> str:
+        if m := regex.search(source.read_text()):
+            return m.group("magic")
+
+        out(f"Cannot find magic in {source}, tried {regex.pattern}")
+        return "unknown"
+
+    work_dir = Path(db["git_repo"])
+    magic_actual_file = work_dir / "Include" / "internal" / "pycore_magic_number.h"
+    magic_actual_re = re.compile(
+        r"^#define\s+PYC_MAGIC_NUMBER\s+(?P<magic>\d+)$", re.MULTILINE
+    )
+    magic_actual = get_magic(magic_actual_file, magic_actual_re)
+
+    magic_expected_file = work_dir / "Lib" / "test" / "test_importlib" / "test_util.py"
+    magic_expected_re = re.compile(
+        r"^\s+EXPECTED_MAGIC_NUMBER = (?P<magic>\d+)$", re.MULTILINE
+    )
+    magic_expected = get_magic(magic_expected_file, magic_expected_re)
+
+    if magic_actual == magic_expected:
+        return
+
+    out(
+        f"Magic numbers in {magic_actual_file} ({magic_actual})"
+        f" and {magic_expected_file} ({magic_expected}) don't match."
+    )
+    if not ask_question("Do you want to continue? This will fail tests in RC stage."):
+        raise ReleaseException("Magic numbers don't match!")
+
+
+def prepare_temporary_branch(db: ReleaseShelf) -> None:
     subprocess.check_call(
         ["git", "checkout", "-b", f"branch-{db['release']}"], cwd=db["git_repo"]
     )
 
 
-def remove_temporary_branch(db: DbfilenameShelf) -> None:
+def remove_temporary_branch(db: ReleaseShelf) -> None:
     subprocess.check_call(
         ["git", "branch", "-D", f"branch-{db['release']}"], cwd=db["git_repo"]
     )
 
 
-def prepare_pydoc_topics(db: DbfilenameShelf) -> None:
+def prepare_pydoc_topics(db: ReleaseShelf) -> None:
+    subprocess.check_call(["make", "venv"], cwd=db["git_repo"] / "Doc")
     subprocess.check_call(["make", "pydoc-topics"], cwd=db["git_repo"] / "Doc")
     shutil.copy2(
         db["git_repo"] / "Doc" / "build" / "pydoc-topics" / "topics.py",
         db["git_repo"] / "Lib" / "pydoc_data" / "topics.py",
     )
+    if db["release"].as_tuple() >= (3, 13):
+        shutil.copy2(
+            db["git_repo"] / "Doc" / "build" / "pydoc-topics" / "module_docs.py",
+            db["git_repo"] / "Lib" / "pydoc_data" / "module_docs.py",
+        )
     subprocess.check_call(
         ["git", "commit", "-a", "--amend", "--no-edit"], cwd=db["git_repo"]
     )
 
 
-def run_autoconf(db: DbfilenameShelf) -> None:
+def run_autoconf(db: ReleaseShelf) -> None:
     # Python 3.12 and newer have a script that runs autoconf.
     regen_configure_sh = db["git_repo"] / "Tools/build/regen-configure.sh"
     if regen_configure_sh.exists():
@@ -445,22 +570,7 @@ def run_autoconf(db: DbfilenameShelf) -> None:
     )
 
 
-def check_pyspecific(db):
-    with open(
-        db["git_repo"] / "Doc" / "tools" / "extensions" / "pyspecific.py"
-    ) as pyspecific:
-        for line in pyspecific:
-            if "SOURCE_URI =" in line:
-                break
-    expected_branch = db["release"].branch
-    expected = (
-        f"SOURCE_URI = 'https://github.com/python/cpython/tree/{expected_branch}/%s'"
-    )
-    if expected != line.strip():
-        raise ReleaseException("SOURCE_URI is incorrect")
-
-
-def bump_version(db: DbfilenameShelf) -> None:
+def bump_version(db: ReleaseShelf) -> None:
     with cd(db["git_repo"]):
         release_mod.bump(db["release"])
     subprocess.check_call(
@@ -468,40 +578,54 @@ def bump_version(db: DbfilenameShelf) -> None:
     )
 
 
-def create_tag(db: DbfilenameShelf) -> None:
+def bump_version_in_docs(db: ReleaseShelf) -> None:
+    update_version_next.main([db["release"].doc_version, str(db["git_repo"])])
+    subprocess.check_call(
+        ["git", "commit", "-a", "--amend", "--no-edit"], cwd=db["git_repo"]
+    )
+
+
+def create_tag(db: ReleaseShelf) -> None:
     with cd(db["git_repo"]):
-        if not release_mod.make_tag(db["release"]):
+        if not release_mod.make_tag(db["release"], sign_gpg=db["sign_gpg"]):
             raise ReleaseException("Error when creating tag")
     subprocess.check_call(
         ["git", "commit", "-a", "--amend", "--no-edit"], cwd=db["git_repo"]
     )
 
 
-def wait_for_source_and_docs_artifacts(db: DbfilenameShelf) -> None:
-    # Determine if we need to wait for docs or only source artifacts.
+def wait_for_build_release(db: ReleaseShelf) -> None:
+    # Determine if we need to wait for docs.
     release_tag = db["release"]
-    should_wait_for_docs = release_tag.is_final or release_tag.is_release_candidate
+    should_wait_for_docs = release_tag.includes_docs
 
     # Create the directory so it's easier to place the artifacts there.
-    release_path = pathlib.Path(db["git_repo"] / str(release_tag))
-    release_path.mkdir(parents=True, exist_ok=True)
+    release_path = Path(db["git_repo"] / str(release_tag))
+    downloads_path = release_path / "downloads"
+    downloads_path.mkdir(parents=True, exist_ok=True)
 
     # Build the list of filepaths we're expecting.
     wait_for_paths = [
-        release_path / "src" / f"Python-{release_tag}.tgz",
-        release_path / "src" / f"Python-{release_tag}.tar.xz",
+        downloads_path / f"Python-{release_tag}.tgz",
+        downloads_path / f"Python-{release_tag}.tar.xz",
     ]
+    if release_tag.as_tuple() >= (3, 14):
+        wait_for_paths += [
+            downloads_path / f"python-{release_tag}-{arch}-linux-android.tar.gz"
+            for arch in ["aarch64", "x86_64"]
+        ]
+    if release_tag.as_tuple() >= (3, 15):
+        wait_for_paths.append(
+            downloads_path / f"python-{release_tag}-iOS-XCframework.tar.gz"
+        )
     if should_wait_for_docs:
         docs_path = release_path / "docs"
+        docs_path.mkdir(parents=True, exist_ok=True)
         wait_for_paths.extend(
             [
                 docs_path / f"python-{release_tag}-docs.epub",
                 docs_path / f"python-{release_tag}-docs-html.tar.bz2",
                 docs_path / f"python-{release_tag}-docs-html.zip",
-                docs_path / f"python-{release_tag}-docs-pdf-a4.tar.bz2",
-                docs_path / f"python-{release_tag}-docs-pdf-a4.zip",
-                docs_path / f"python-{release_tag}-docs-pdf-letter.tar.bz2",
-                docs_path / f"python-{release_tag}-docs-pdf-letter.zip",
                 docs_path / f"python-{release_tag}-docs-texinfo.tar.bz2",
                 docs_path / f"python-{release_tag}-docs-texinfo.zip",
                 docs_path / f"python-{release_tag}-docs-text.tar.bz2",
@@ -509,18 +633,40 @@ def wait_for_source_and_docs_artifacts(db: DbfilenameShelf) -> None:
             ]
         )
 
-    print(
-        f"Waiting for source{' and docs' if should_wait_for_docs else ''} artifacts to be built"
-    )
-    print(f"Artifacts should be placed at '{release_path}':")
+    print("Once the build-release workflow is complete:")
+    print("- Download its artifacts from the workflow summary page.")
+    print(f"- Copy the following files into {release_path}:")
     for path in wait_for_paths:
-        print(f"- '{os.path.relpath(path, release_path)}'")
+        print(f"  - {os.path.relpath(path, release_path)}")
+    print("The script will continue once all files are present.")
 
     while not all(path.exists() for path in wait_for_paths):
         time.sleep(1)
 
 
-def sign_source_artifacts(db: DbfilenameShelf) -> None:
+def check_doc_unreleased_version(db: ReleaseShelf) -> None:
+    print("Checking built docs for '(unreleased)'")
+    # This string is generated when a `versionadded:: next` directive is
+    # left in the docs, which means the `bump_version_in_docs` step
+    # didn't do its job.
+    # But, there could also be a false positive.
+    release_tag = db["release"]
+    docs_path = Path(db["git_repo"]) / str(release_tag) / "docs"
+    archive_path = docs_path / f"python-{release_tag}-docs-html.tar.bz2"
+    if release_tag.includes_docs:
+        assert archive_path.exists()
+    if archive_path.exists():
+        with tempfile.TemporaryDirectory() as temp_dir:
+            subprocess.run(["tar", "-xjf", archive_path, "-C", temp_dir])
+            proc = subprocess.run(["grep", "-rHn", "[(]unreleased[)]", temp_dir])
+            if proc.returncode == 0:
+                if not ask_question(
+                    "Are these `(unreleased)` strings in built docs OK?"
+                ):
+                    raise AssertionError("`(unreleased)` strings found in docs")
+
+
+def sign_source_artifacts(db: ReleaseShelf) -> None:
     print("Signing tarballs with GPG")
     uid = os.environ.get("GPG_KEY_FOR_RELEASE")
     if not uid:
@@ -528,28 +674,38 @@ def sign_source_artifacts(db: DbfilenameShelf) -> None:
         subprocess.check_call('gpg -K | grep -A 1 "^sec"', shell=True)
         uid = input("Please enter key ID to use for signing: ")
 
-    tarballs_path = pathlib.Path(db["git_repo"] / str(db["release"]) / "src")
-    tgz = str(tarballs_path / (f"Python-{db['release']}.tgz"))
-    xz = str(tarballs_path / (f"Python-{db['release']}.tar.xz"))
+    tarballs_path = Path(db["git_repo"] / str(db["release"]) / "downloads")
+    tgz = str(tarballs_path / f"Python-{db['release']}.tgz")
+    xz = str(tarballs_path / f"Python-{db['release']}.tar.xz")
 
     subprocess.check_call(["gpg", "-bas", "-u", uid, tgz])
     subprocess.check_call(["gpg", "-bas", "-u", uid, xz])
 
     print("Signing tarballs with Sigstore")
-    subprocess.check_call(
-        [
-            "python3",
-            "-m",
-            "sigstore",
-            "sign",
-            "--oidc-disable-ambient-providers",
-            tgz,
-            xz,
-        ]
-    )
+    for filename in (tgz, xz):
+        cert_file = filename + ".crt"
+        sig_file = filename + ".sig"
+        bundle_file = filename + ".sigstore"
+
+        subprocess.check_call(
+            [
+                sys.executable,
+                "-m",
+                "sigstore",
+                "sign",
+                "--oidc-disable-ambient-providers",
+                "--signature",
+                sig_file,
+                "--certificate",
+                cert_file,
+                "--bundle",
+                bundle_file,
+                filename,
+            ]
+        )
 
 
-def build_sbom_artifacts(db):
+def build_sbom_artifacts(db: ReleaseShelf) -> None:
 
     # Skip building an SBOM if there isn't a 'Misc/sbom.spdx.json' file.
     if not (db["git_repo"] / "Misc/sbom.spdx.json").exists():
@@ -560,7 +716,9 @@ def build_sbom_artifacts(db):
     # For each source tarball build an SBOM.
     for ext in (".tgz", ".tar.xz"):
         tarball_name = f"Python-{release_version}{ext}"
-        tarball_path = str(db["git_repo"] / str(db["release"]) / "src" / tarball_name)
+        tarball_path = str(
+            db["git_repo"] / str(db["release"]) / "downloads" / tarball_name
+        )
 
         print(f"Building an SBOM for artifact '{tarball_name}'")
         sbom_data = sbom.create_sbom_for_source_tarball(tarball_path)
@@ -570,7 +728,9 @@ def build_sbom_artifacts(db):
 
 
 class MySFTPClient(paramiko.SFTPClient):
-    def put_dir(self, source: str, target: str, progress: Any = None) -> None:
+    def put_dir(
+        self, source: str | Path, target: str | Path, progress: Any = None
+    ) -> None:
         for item in os.listdir(source):
             if os.path.isfile(os.path.join(source, item)):
                 progress.text(item)
@@ -584,7 +744,9 @@ class MySFTPClient(paramiko.SFTPClient):
                     progress=progress,
                 )
 
-    def mkdir(self, path: str, mode: int = 511, ignore_existing: bool = False) -> None:
+    def mkdir(
+        self, path: bytes | str, mode: int = 511, ignore_existing: bool = False
+    ) -> None:
         try:
             super().mkdir(path, mode)
         except OSError:
@@ -594,21 +756,24 @@ class MySFTPClient(paramiko.SFTPClient):
                 raise
 
 
-def upload_files_to_server(db: DbfilenameShelf) -> None:
+def upload_files_to_server(db: ReleaseShelf, server: str) -> None:
     client = paramiko.SSHClient()
     client.load_system_host_keys()
-    client.set_missing_host_key_policy(paramiko.WarningPolicy)
-    client.connect(DOWNLOADS_SERVER, port=22, username=db["ssh_user"])
+    client.set_missing_host_key_policy(paramiko.RejectPolicy)
+    client.connect(server, port=22, username=db["ssh_user"], key_filename=db["ssh_key"])
+    transport = client.get_transport()
+    assert transport is not None, f"SSH transport to {server} is None"
 
-    destination = pathlib.Path(f"/home/psf-users/{db['ssh_user']}/{db['release']}")
-    ftp_client = MySFTPClient.from_transport(client.get_transport())
+    destination = Path(f"/home/psf-users/{db['ssh_user']}/{db['release']}")
+    ftp_client = MySFTPClient.from_transport(transport)
+    assert ftp_client is not None, f"SFTP client to {server} is None"
 
     client.exec_command(f"rm -rf {destination}")
 
     with contextlib.suppress(OSError):
         ftp_client.mkdir(str(destination))
 
-    artifacts_path = pathlib.Path(db["git_repo"] / str(db["release"]))
+    artifacts_path = Path(db["git_repo"] / str(db["release"]))
 
     shutil.rmtree(artifacts_path / f"Python-{db['release']}", ignore_errors=True)
 
@@ -622,100 +787,90 @@ def upload_files_to_server(db: DbfilenameShelf) -> None:
                 progress=progress,
             )
 
-    upload_subdir("src")
-    if (artifacts_path / "docs").exists():
+    if server == DOCS_SERVER:
         upload_subdir("docs")
+    elif server == DOWNLOADS_SERVER:
+        upload_subdir("downloads")
+        if (artifacts_path / "docs").exists():
+            upload_subdir("docs")
+
     ftp_client.close()
 
 
-def place_files_in_download_folder(db: DbfilenameShelf) -> None:
+def upload_files_to_downloads_server(db: ReleaseShelf) -> None:
+    upload_files_to_server(db, DOWNLOADS_SERVER)
+
+
+def place_files_in_download_folder(db: ReleaseShelf) -> None:
     client = paramiko.SSHClient()
     client.load_system_host_keys()
-    client.set_missing_host_key_policy(paramiko.WarningPolicy)
-    client.connect(DOWNLOADS_SERVER, port=22, username=db["ssh_user"])
+    client.set_missing_host_key_policy(paramiko.RejectPolicy)
+    client.connect(
+        DOWNLOADS_SERVER, port=22, username=db["ssh_user"], key_filename=db["ssh_key"]
+    )
+    transport = client.get_transport()
+    assert transport is not None, f"SSH transport to {DOWNLOADS_SERVER} is None"
 
-    # Sources
+    # Downloads
 
     source = f"/home/psf-users/{db['ssh_user']}/{db['release']}"
     destination = f"/srv/www.python.org/ftp/python/{db['release'].normalized()}"
 
     def execute_command(command: str) -> None:
-        channel = client.get_transport().open_session()
+        channel = transport.open_session()
         channel.exec_command(command)
         if channel.recv_exit_status() != 0:
             raise ReleaseException(channel.recv_stderr(1000))
 
-    execute_command(f"mkdir -p {destination}")
-    execute_command(f"cp {source}/src/* {destination}")
-    execute_command(f"chgrp downloads {destination}")
-    execute_command(f"chmod 775 {destination}")
-    execute_command(f"find {destination} -type f -exec chmod 664 {{}} \\;")
+    def copy_and_set_permissions(source_glob: str, destination: str) -> None:
+        execute_command(f"mkdir -p {destination}")
+        execute_command(f"cp {source_glob} {destination}")
+        # Skip chgrp/chmod if already correct: another RM may have created
+        # the directory, and only the owner can change group or permissions.
+        execute_command(
+            f"find {destination} -maxdepth 0 ! -group downloads "
+            f"-exec chgrp downloads {{}} +"
+        )
+        execute_command(
+            f"find {destination} -maxdepth 0 ! -perm 775 -exec chmod 775 {{}} +"
+        )
+        execute_command(
+            f"find {destination} -maxdepth 1 -type f -user $USER ! -perm 664 "
+            f"-exec chmod 664 {{}} +"
+        )
+
+    copy_and_set_permissions(f"{source}/downloads/*", destination)
 
     # Docs
-
-    release_tag: release_mod.Tag = db["release"]
+    release_tag = db["release"]
     if release_tag.is_final or release_tag.is_release_candidate:
-        source = f"/home/psf-users/{db['ssh_user']}/{db['release']}"
-        destination = f"/srv/www.python.org/ftp/python/doc/{release_tag}"
-
-        def execute_command(command: str) -> None:
-            channel = client.get_transport().open_session()
-            channel.exec_command(command)
-            if channel.recv_exit_status() != 0:
-                raise ReleaseException(channel.recv_stderr(1000))
-
-        execute_command(f"mkdir -p {destination}")
-        execute_command(f"cp {source}/docs/* {destination}")
-        execute_command(f"chgrp downloads {destination}")
-        execute_command(f"chmod 775 {destination}")
-        execute_command(f"find {destination} -type f -exec chmod 664 {{}} \\;")
+        copy_and_set_permissions(
+            f"{source}/docs/*",
+            f"/srv/www.python.org/ftp/python/doc/{release_tag}",
+        )
 
 
-def upload_docs_to_the_docs_server(db: DbfilenameShelf) -> None:
+def upload_docs_to_the_docs_server(db: ReleaseShelf) -> None:
+    release_tag: release_mod.Tag = db["release"]
+    if not (release_tag.is_final or release_tag.is_release_candidate):
+        return
+
+    upload_files_to_server(db, DOCS_SERVER)
+
+
+def unpack_docs_in_the_docs_server(db: ReleaseShelf) -> None:
     release_tag: release_mod.Tag = db["release"]
     if not (release_tag.is_final or release_tag.is_release_candidate):
         return
 
     client = paramiko.SSHClient()
     client.load_system_host_keys()
-    client.set_missing_host_key_policy(paramiko.WarningPolicy)
-    client.connect(DOCS_SERVER, port=22, username=db["ssh_user"])
-
-    destination = pathlib.Path(f"/home/psf-users/{db['ssh_user']}/{db['release']}")
-    ftp_client = MySFTPClient.from_transport(client.get_transport())
-
-    client.exec_command(f"rm -rf {destination}")
-
-    with contextlib.suppress(OSError):
-        ftp_client.mkdir(str(destination))
-
-    artifacts_path = pathlib.Path(db["git_repo"] / str(db["release"]))
-
-    shutil.rmtree(artifacts_path / f"Python-{db['release']}", ignore_errors=True)
-
-    def upload_subdir(subdir: str) -> None:
-        with contextlib.suppress(OSError):
-            ftp_client.mkdir(str(destination / subdir))
-        with alive_bar(len(tuple((artifacts_path / subdir).glob("**/*")))) as progress:
-            ftp_client.put_dir(
-                artifacts_path / subdir,
-                str(destination / subdir),
-                progress=progress,
-            )
-
-    upload_subdir("docs")
-    ftp_client.close()
-
-
-def unpack_docs_in_the_docs_server(db: DbfilenameShelf) -> None:
-    release_tag: release_mod.Tag = db["release"]
-    if not (release_tag.is_final or release_tag.is_release_candidate):
-        return
-
-    client = paramiko.SSHClient()
-    client.load_system_host_keys()
-    client.set_missing_host_key_policy(paramiko.WarningPolicy)
-    client.connect(DOCS_SERVER, port=22, username=db["ssh_user"])
+    client.set_missing_host_key_policy(paramiko.RejectPolicy)
+    client.connect(
+        DOCS_SERVER, port=22, username=db["ssh_user"], key_filename=db["ssh_key"]
+    )
+    transport = client.get_transport()
+    assert transport is not None, f"SSH transport to {DOCS_SERVER} is None"
 
     # Sources
 
@@ -723,7 +878,7 @@ def unpack_docs_in_the_docs_server(db: DbfilenameShelf) -> None:
     destination = f"/srv/docs.python.org/release/{release_tag}"
 
     def execute_command(command: str) -> None:
-        channel = client.get_transport().open_session()
+        channel = transport.open_session()
         channel.exec_command(command)
         if channel.recv_exit_status() != 0:
             raise ReleaseException(channel.recv_stderr(1000))
@@ -738,6 +893,7 @@ def unpack_docs_in_the_docs_server(db: DbfilenameShelf) -> None:
     execute_command(f"find {destination} -type f -exec chmod 664 {{}} \\;")
 
 
+@functools.cache
 def extract_github_owner(url: str) -> str:
     if https_match := re.match(r"(https://)?github\.com/([^/]+)/", url):
         return https_match.group(2)
@@ -749,33 +905,41 @@ def extract_github_owner(url: str) -> str:
         )
 
 
-def start_build_of_source_and_docs(db: DbfilenameShelf) -> None:
-    # Get the git commit SHA for the tag
+@functools.cache
+def get_commit_sha(git_version: str, git_repo: Path) -> str:
+    """Get the Git commit SHA for the tag"""
     commit_sha = (
         subprocess.check_output(
-            ["git", "rev-list", "-n", "1", db["release"].gitname], cwd=db["git_repo"]
+            ["git", "rev-list", "-n", "1", git_version], cwd=git_repo
         )
         .decode()
         .strip()
     )
+    return commit_sha
 
-    # Get the owner of the GitHub repo (first path segment in a 'github.com' remote URL)
-    # This works for both 'https' and 'ssh' style remote URLs.
+
+@functools.cache
+def get_origin_remote_url(git_repo: Path) -> str:
+    """Get the owner of the GitHub repo (first path segment in a 'github.com' remote URL)
+    This works for both 'https' and 'ssh' style remote URLs."""
     origin_remote_url = (
         subprocess.check_output(
-            ["git", "ls-remote", "--get-url", "origin"], cwd=db["git_repo"]
+            ["git", "ls-remote", "--get-url", "origin"], cwd=git_repo
         )
         .decode()
         .strip()
     )
+    return origin_remote_url
+
+
+def start_build_release(db: ReleaseShelf) -> None:
+    commit_sha = get_commit_sha(db["release"].gitname, db["git_repo"])
+    origin_remote_url = get_origin_remote_url(db["git_repo"])
     origin_remote_github_owner = extract_github_owner(origin_remote_url)
     # We ask for human verification at this point since this commit SHA is 'locked in'
     print()
     print(
         f"Go to https://github.com/{origin_remote_github_owner}/cpython/commit/{commit_sha}"
-    )
-    print(
-        "- Ensure that there is no warning that the commit does not belong to this repository."
     )
     print("- Ensure that the commit diff does not contain any unexpected changes.")
     print(
@@ -790,39 +954,107 @@ def start_build_of_source_and_docs(db: DbfilenameShelf) -> None:
     # After visually confirming the release manager can start the build process
     # with the known good commit SHA.
     print()
-    print(
-        "Go to https://github.com/python/release-tools/actions/workflows/source-and-docs-release.yml"
+    cmd = (
+        "gh workflow run build-release.yml --repo python/release-tools"
+        f" -f git_remote={origin_remote_github_owner}"
+        f" -f git_commit={commit_sha}"
+        f" -f cpython_release={db['release']}"
     )
-    print("Select 'Run workflow' and enter the following values:")
-    print(f"- Git remote to checkout: {origin_remote_github_owner}")
-    print(f"- Git commit to target for the release: {commit_sha}")
-    print(f"- CPython release number: {db['release']}")
+    subprocess.check_call(shlex.split(cmd))
+    print(
+        "Go to https://github.com/python/release-tools/actions/workflows/build-release.yml"
+    )
     print()
 
-    if not ask_question("Have you started the source and docs build?"):
-        raise ReleaseException("Source and docs build must be started")
+
+def start_windows_build(db: ReleaseShelf) -> None:
+    # Security releases are source-only: no installers are built for Windows
+    # or macOS, so there is no Windows build to start.
+    if db["security_release"]:
+        print("Skipping: security releases are source-only, no Windows build needed")
+        return
+
+    commit_sha = get_commit_sha(db["release"].gitname, db["git_repo"])
+    origin_remote_url = get_origin_remote_url(db["git_repo"])
+    origin_remote_github_owner = extract_github_owner(origin_remote_url)
+
+    print("Start the Windows build:")
+    print(
+        "Go to\thttps://dev.azure.com/Python/cpython/_build?definitionId=21&_a=summary"
+    )
+    print("Click:\t'Run pipeline'")
+    print()
+    print("Pipeline version")
+    print()
+    print("Select pipeline version by branch/tag:\tleave 'main'")
+    print("Commit:\tleave blank")
+    print()
+    print("Pipeline version")
+    print()
+    print(f"Git remote:\t{origin_remote_github_owner}")
+    print("If Other, specify Git remote:\tleave 'python'")
+    print(f"Git tag:\t{db['release'].gitname}")
+    print(f"Git commit:\t{commit_sha}")
+    print("[x] Publish release")
+    print("Check the version specific boxes")
+    print()
+    print("Click:\t'Next: Resources'")
+    print("Click:\t'Run'")
+    print()
+    print("On the run summary page, select '...' > 'Retain' to preserve the run.")
+    print()
+
+    if not ask_question("Have you started the Windows build?"):
+        raise ReleaseException("Windows build must be started")
 
 
-def send_email_to_platform_release_managers(db: DbfilenameShelf) -> None:
+def send_email_to_platform_release_managers(db: ReleaseShelf) -> None:
+    # Security releases are source-only: no installers are built for Windows
+    # or macOS, so the platform release managers don't need the commit SHA.
+    if db["security_release"]:
+        print(
+            "Skipping: security releases are source-only, "
+            "no platform release managers to notify"
+        )
+        return
+
+    commit_sha = get_commit_sha(db["release"].gitname, db["git_repo"])
+    origin_remote_url = get_origin_remote_url(db["git_repo"])
+    origin_remote_github_owner = extract_github_owner(origin_remote_url)
+    github_prefix = f"https://github.com/{origin_remote_github_owner}/cpython/tree"
+
+    print()
+    print(f"{github_prefix}/{db['release'].gitname}")
+    print(f"Git commit SHA: {commit_sha}")
+    print(
+        "build-release workflow: https://github.com/python/release-tools/actions/runs/[ENTER-RUN-ID-HERE]"
+    )
+    print(
+        "Windows build: https://dev.azure.com/Python/cpython/_build/results?buildId=[ENTER-BUILD-ID-HERE]&view=results"
+    )
+    print()
+
     if not ask_question(
         "Have you notified the platform release managers about the availability of the commit SHA and tag?"
     ):
-        raise ReleaseException("Platform release managers muy be notified")
+        raise ReleaseException("Platform release managers must be notified")
 
 
-def create_release_object_in_db(db: DbfilenameShelf) -> None:
+def create_release_object_in_db(db: ReleaseShelf) -> None:
     print(
         "Go to https://www.python.org/admin/downloads/release/add/ and create a new release"
     )
-    if not ask_question(f"Have you already created a new release for {db['release']}"):
-        raise ReleaseException("The django release object has not been created")
+    if not ask_question(f"Have you already created a new release for {db['release']}?"):
+        raise ReleaseException("The Django release object has not been created")
 
 
-def wait_until_all_files_are_in_folder(db: DbfilenameShelf) -> None:
+def wait_until_all_files_are_in_folder(db: ReleaseShelf) -> None:
     client = paramiko.SSHClient()
     client.load_system_host_keys()
-    client.set_missing_host_key_policy(paramiko.WarningPolicy)
-    client.connect(DOWNLOADS_SERVER, port=22, username=db["ssh_user"])
+    client.set_missing_host_key_policy(paramiko.RejectPolicy)
+    client.connect(
+        DOWNLOADS_SERVER, port=22, username=db["ssh_user"], key_filename=db["ssh_key"]
+    )
     ftp_client = client.open_sftp()
 
     destination = f"/srv/www.python.org/ftp/python/{db['release'].normalized()}"
@@ -837,35 +1069,54 @@ def wait_until_all_files_are_in_folder(db: DbfilenameShelf) -> None:
             raise FileNotFoundError(
                 f"The release folder in {destination} has not been created"
             ) from None
-        are_windows_files_there = f"python-{release}.exe" in all_files
+        if db["release"].as_tuple() >= (3, 16):
+            are_windows_files_there = f"windows-{release}.json" in all_files
+        else:
+            are_windows_files_there = f"python-{release}.exe" in all_files
         are_macos_files_there = f"python-{release}-macos11.pkg" in all_files
         are_linux_files_there = f"Python-{release}.tgz" in all_files
-        are_all_files_there = (
-            are_linux_files_there and are_windows_files_there and are_macos_files_there
-        )
-        if not are_all_files_there:
-            linux_tick = "✅" if are_linux_files_there else "❎"
-            windows_tick = "✅" if are_windows_files_there else "❎"
-            macos_tick = "✅" if are_macos_files_there else "❎"
-            print(
-                f"\rWaiting for files: Linux {linux_tick} Windows {windows_tick} Mac {macos_tick}",
-                flush=True,
-                end="",
+
+        if db["security_release"]:
+            # For security releases, only check Linux files
+            are_all_files_there = are_linux_files_there
+        else:
+            # For regular releases, check all platforms
+            are_all_files_there = (
+                are_linux_files_there
+                and are_windows_files_there
+                and are_macos_files_there
             )
+
+        if not are_all_files_there:
+            linux_tick = "✅" if are_linux_files_there else "❌"
+            windows_tick = "✅" if are_windows_files_there else "❌"
+            macos_tick = "✅" if are_macos_files_there else "❌"
+
+            if db["security_release"]:
+                waiting = f"\rWaiting for files: Linux {linux_tick} (security release - only checking Linux)"
+            else:
+                waiting = f"\rWaiting for files: Linux {linux_tick}  Windows {windows_tick}  Mac {macos_tick} "
+
+            print(waiting, flush=True, end="")
             time.sleep(1)
     print()
 
 
-def run_add_to_python_dot_org(db: DbfilenameShelf) -> None:
+def run_add_to_python_dot_org(db: ReleaseShelf) -> None:
     client = paramiko.SSHClient()
     client.load_system_host_keys()
-    client.set_missing_host_key_policy(paramiko.WarningPolicy)
-    client.connect(DOWNLOADS_SERVER, port=22, username=db["ssh_user"])
+    client.set_missing_host_key_policy(paramiko.RejectPolicy)
+    client.connect(
+        DOWNLOADS_SERVER, port=22, username=db["ssh_user"], key_filename=db["ssh_key"]
+    )
+    transport = client.get_transport()
+    assert transport is not None, f"SSH transport to {DOWNLOADS_SERVER} is None"
 
     # Ensure the file is there
-    source = pathlib.Path(__file__).parent / "add-to-pydotorg.py"
-    destination = pathlib.Path(f"/home/psf-users/{db['ssh_user']}/add-to-pydotorg.py")
-    ftp_client = MySFTPClient.from_transport(client.get_transport())
+    source = Path(__file__).parent / "add_to_pydotorg.py"
+    destination = Path(f"/home/psf-users/{db['ssh_user']}/add_to_pydotorg.py")
+    ftp_client = MySFTPClient.from_transport(transport)
+    assert ftp_client is not None, f"SFTP client to {DOWNLOADS_SERVER} is None"
     ftp_client.put(str(source), str(destination))
     ftp_client.close()
 
@@ -873,22 +1124,31 @@ def run_add_to_python_dot_org(db: DbfilenameShelf) -> None:
     assert auth_info is not None
 
     # Do the interactive flow to get an identity for Sigstore
-    issuer = sigstore.oidc.Issuer(sigstore.oidc.DEFAULT_OAUTH_ISSUER_URL)
+    trust_config = sigstore.models.ClientTrustConfig.production()
+    oidc_url = trust_config.signing_config.get_oidc_url()
+    issuer = sigstore.oidc.Issuer(oidc_url)
     identity_token = issuer.identity_token()
 
+    print("Adding files to python.org...")
     stdin, stdout, stderr = client.exec_command(
-        f"AUTH_INFO={auth_info} SIGSTORE_IDENTITY_TOKEN={identity_token} python3 add-to-pydotorg.py {db['release']}"
+        f"AUTH_INFO={auth_info} SIGSTORE_IDENTITY_TOKEN={identity_token} python3 add_to_pydotorg.py {db['release']}"
     )
-    stderr_text = stderr.read().decode()
-    if stderr_text:
-        raise paramiko.SSHException(f"Failed to execute the command: {stderr_text}")
     stdout_text = stdout.read().decode()
+    stderr_text = stderr.read().decode()
+    exit_status = stdout.channel.recv_exit_status()
+    if exit_status != 0:
+        raise paramiko.SSHException(
+            f"Failed to execute the command (exit code {exit_status}): {stderr_text}"
+        )
     print("-- Command output --")
     print(stdout_text)
+    if stderr_text:
+        print("-- Command stderr --")
+        print(stderr_text)
     print("-- End of command output --")
 
 
-def purge_the_cdn(db: DbfilenameShelf) -> None:
+def purge_the_cdn(db: ReleaseShelf) -> None:
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows; U; Windows NT 6.1; en-US; rv:1.9.1.6) Gecko/20091201 Firefox/3.5.6"
     }
@@ -897,15 +1157,28 @@ def purge_the_cdn(db: DbfilenameShelf) -> None:
         f"https://www.python.org/downloads/release/python-{str(db['release']).replace('.', '')}/",
         f"https://docs.python.org/release/{db['release']}/",
         f"https://www.python.org/ftp/python/{normalized_release}/",
-        f"https://www.python.org/ftp/python/{normalized_release}/Python-{db['release']}.tgz",
-        f"https://www.python.org/ftp/python/{normalized_release}/Python-{db['release']}.tgz.asc",
-        f"https://www.python.org/ftp/python/{normalized_release}/Python-{db['release']}.tar.xz",
-        f"https://www.python.org/ftp/python/{normalized_release}/Python-{db['release']}.tar.xz.asc",
         f"https://docs.python.org/release/{normalized_release}/",
         "https://www.python.org/downloads/",
         "https://www.python.org/downloads/windows/",
         "https://www.python.org/downloads/macos/",
     ]
+    # Purge the source URLs and their associated metadata files.
+    source_urls = [
+        f"https://www.python.org/ftp/python/{normalized_release}/Python-{db['release']}.tgz",
+        f"https://www.python.org/ftp/python/{normalized_release}/Python-{db['release']}.tar.xz",
+    ]
+    for source_url in source_urls:
+        urls.extend(
+            [
+                f"{source_url}",
+                f"{source_url}.asc",
+                f"{source_url}.crt",
+                f"{source_url}.sig",
+                f"{source_url}.sigstore",
+                f"{source_url}.spdx.json",
+            ]
+        )
+
     for url in urls:
         req = urllib.request.Request(url=url, headers=headers, method="PURGE")
         # try:
@@ -914,25 +1187,16 @@ def purge_the_cdn(db: DbfilenameShelf) -> None:
             raise RuntimeError("Failed to purge the python.org/downloads CDN")
 
 
-def modify_the_release_to_the_prerelease_pages(db: DbfilenameShelf) -> None:
-    pre_release_tags = {"rc", "b", "a"}
-    if any(tag in str(db["release"]) for tag in pre_release_tags):
-        if not ask_question(
-            "Have you already added the release to https://www.python.org/download/pre-releases/"
-        ):
-            raise ReleaseException(
-                "The release has not been added to the pre-release page"
-            )
-    else:
-        if not ask_question(
-            "Have you already removed the release from https://www.python.org/download/pre-releases/"
-        ):
-            raise ReleaseException(
-                "The release has not been removed from the pre-release page"
-            )
+def announce_release(db: ReleaseShelf) -> None:
+    if not ask_question(
+        "Have you announced the release at https://discuss.python.org/c/core-dev/23 "
+        "and https://blog.python.org?\n"
+        "Tip: use the 'release' and 'releases' tags respectively."
+    ):
+        raise ReleaseException("The release has not been announced")
 
 
-def post_release_merge(db: DbfilenameShelf) -> None:
+def post_release_merge(db: ReleaseShelf) -> None:
     subprocess.check_call(
         ["git", "fetch", "--all"],
         cwd=db["git_repo"],
@@ -956,7 +1220,7 @@ def post_release_merge(db: DbfilenameShelf) -> None:
     )
 
 
-def post_release_tagging(db: DbfilenameShelf) -> None:
+def post_release_tagging(db: ReleaseShelf) -> None:
     release_tag: release_mod.Tag = db["release"]
 
     subprocess.check_call(
@@ -964,8 +1228,13 @@ def post_release_tagging(db: DbfilenameShelf) -> None:
         cwd=db["git_repo"],
     )
 
+    if release_tag.is_feature_freeze_release:
+        checkout_branch = release_tag.basic_version
+    else:
+        checkout_branch = release_tag.branch
+
     subprocess.check_call(
-        ["git", "checkout", release_tag.branch],
+        ["git", "checkout", checkout_branch],
         cwd=db["git_repo"],
     )
 
@@ -978,7 +1247,7 @@ def post_release_tagging(db: DbfilenameShelf) -> None:
     )
 
 
-def maybe_prepare_new_main_branch(db: DbfilenameShelf) -> None:
+def maybe_prepare_new_main_branch(db: ReleaseShelf) -> None:
     release_tag: release_mod.Tag = db["release"]
 
     if not release_tag.is_feature_freeze_release:
@@ -1004,13 +1273,35 @@ def maybe_prepare_new_main_branch(db: DbfilenameShelf) -> None:
         cwd=db["git_repo"],
     )
 
+    whatsnew_toctree_file = "Doc/whatsnew/index.rst"
+    with cd(db["git_repo"]):
+        update_whatsnew_toctree(db, whatsnew_toctree_file)
+
+    subprocess.check_call(
+        ["git", "add", whatsnew_toctree_file],
+        cwd=db["git_repo"],
+    )
+
     subprocess.check_call(
         ["git", "commit", "-a", "-m", f"Python {new_release}"],
         cwd=db["git_repo"],
     )
 
 
-def branch_new_versions(db: DbfilenameShelf) -> None:
+def update_whatsnew_toctree(db: ReleaseShelf, filename: str) -> None:
+    release_tag: release_mod.Tag = db["release"]
+    this_rst = f"   {release_tag.major}.{release_tag.minor}.rst"
+    next_rst = f"   {release_tag.major}.{release_tag.minor+1}.rst"
+    new = next_rst + "\n" + this_rst
+
+    with open(filename) as f:
+        contents = f.read()
+    contents = contents.replace(this_rst, new)
+    with open(filename, "w") as f:
+        f.write(contents)
+
+
+def branch_new_versions(db: ReleaseShelf) -> None:
     release_tag: release_mod.Tag = db["release"]
 
     if not release_tag.is_feature_freeze_release:
@@ -1019,12 +1310,12 @@ def branch_new_versions(db: DbfilenameShelf) -> None:
     subprocess.check_call(["git", "checkout", "main"], cwd=db["git_repo"])
 
     subprocess.check_call(
-        ["git", "checkout", "-b", release_tag.branch],
+        ["git", "checkout", "-b", release_tag.basic_version],
         cwd=db["git_repo"],
     )
 
 
-def is_mirror(repo: pathlib.Path, remote: str) -> bool:
+def is_mirror(repo: Path, remote: str) -> bool:
     """Return True if the `repo` directory was created with --mirror."""
 
     cmd = ["git", "config", "--local", "--get", f"remote.{remote}.mirror"]
@@ -1035,7 +1326,7 @@ def is_mirror(repo: pathlib.Path, remote: str) -> bool:
     return out.startswith(b"true")
 
 
-def push_to_local_fork(db: DbfilenameShelf) -> None:
+def push_to_local_fork(db: ReleaseShelf) -> None:
     def _push_to_local(dry_run: bool = False) -> None:
         git_command = ["git", "push"]
         if dry_run:
@@ -1059,7 +1350,7 @@ def push_to_local_fork(db: DbfilenameShelf) -> None:
     _push_to_local(dry_run=False)
 
 
-def push_to_upstream(db: DbfilenameShelf) -> None:
+def push_to_upstream(db: ReleaseShelf) -> None:
     release_tag: release_mod.Tag = db["release"]
 
     def _push_to_upstream(dry_run: bool = False) -> None:
@@ -1090,32 +1381,20 @@ def push_to_upstream(db: DbfilenameShelf) -> None:
 
     _push_to_upstream(dry_run=True)
     if not ask_question(
-        "Does these operations look reasonable? ⚠️⚠️⚠️ Answering 'yes' will push to the upstream repository ⚠️⚠️⚠️"
+        "Do these operations look reasonable? ⚠️⚠️⚠️ Answering 'yes' will push to the upstream repository ⚠️⚠️⚠️"
     ):
         raise ReleaseException("Something is wrong - Push to upstream aborted")
-    if not ask_question("Is the target branch unprotected for your user?"):
+    if not ask_question(
+        "Is the target branch unprotected for your user? "
+        "Check at https://github.com/python/cpython/settings/branches"
+    ):
         raise ReleaseException("The target branch is not unprotected for your user")
     _push_to_upstream(dry_run=False)
 
 
 def main() -> None:
 
-    if "linux" not in sys.platform:
-        print(
-            """\
-WARNING! This script has not been tested on a platform other than Linux.
-
-Although it should work correctly as long as you have all the dependencies,
-some things may not work as expected. As a release manager, you should try to
-fix these things in this script so it also support your platform.
-"""
-        )
-        if not ask_question("Do you want to continue?"):
-            raise ReleaseException(
-                "This release script is not compatible with the running platform"
-            )
-
-    parser = argparse.ArgumentParser(description="Process some integers.")
+    parser = argparse.ArgumentParser(description="Make a CPython release.")
 
     def _release_type(release: str) -> str:
         if not RELEASE_REGEXP.match(release):
@@ -1132,7 +1411,7 @@ fix these things in this script so it also support your platform.
     parser.add_argument(
         "--repository",
         dest="repo",
-        help="Location of the cpython repository",
+        help="Location of the CPython repository",
         required=True,
         type=str,
     )
@@ -1140,7 +1419,7 @@ fix these things in this script so it also support your platform.
     def _api_key(api_key: str) -> str:
         if not API_KEY_REGEXP.match(api_key):
             raise argparse.ArgumentTypeError(
-                "Invalid api key format. It must be on the form USER:API_KEY"
+                "Invalid API key format. It must be on the form USER:API_KEY"
             )
         return api_key
 
@@ -1157,51 +1436,88 @@ fix these things in this script so it also support your platform.
         help="Username to be used when authenticating via ssh",
         type=str,
     )
+    parser.add_argument(
+        "--ssh-key",
+        dest="ssh_key",
+        default=None,
+        help="Path to the SSH key file to use for authentication",
+        type=str,
+    )
     args = parser.parse_args()
+
     auth_key = args.auth_key or os.getenv("AUTH_INFO")
     assert isinstance(auth_key, str), "We need an AUTH_INFO env var or --auth-key"
+
+    if sys.platform not in ("darwin", "linux"):
+        print(
+            """\
+WARNING! This script has not been tested on a platform other than Linux and macOS.
+
+Although it should work correctly as long as you have all the dependencies,
+some things may not work as expected. As a release manager, you should try to
+fix these things in this script so it also supports your platform.
+"""
+        )
+        if not ask_question("Do you want to continue?"):
+            raise ReleaseException(
+                "This release script is not compatible with the running platform"
+            )
+
+    release_tag = release_mod.Tag(args.release)
+    magic = release_tag.as_tuple() >= (3, 14)
+    no_gpg = release_tag.as_tuple() >= (3, 14)  # see PEP 761
     tasks = [
-        Task(check_git, "Checking git is available"),
+        Task(check_gh, "Checking gh is available"),
+        Task(check_git, "Checking Git is available"),
         Task(check_make, "Checking make is available"),
         Task(check_blurb, "Checking blurb is available"),
-        Task(check_docker, "Checking docker is available"),
+        Task(check_docker, "Checking Docker is available"),
+        Task(check_docker_running, "Checking Docker is running"),
         Task(check_autoconf, "Checking autoconf is available"),
-        Task(check_gpg_keys, "Checking GPG keys"),
-        Task(check_ssh_connection, f"Validating ssh connection to {DOWNLOADS_SERVER}"),
+        *([] if no_gpg else [Task(check_gpg_keys, "Checking GPG keys")]),
+        Task(
+            check_ssh_connection,
+            f"Validating ssh connection to {DOWNLOADS_SERVER} and {DOCS_SERVER}",
+        ),
+        Task(check_sigstore_client, "Checking Sigstore CLI"),
         Task(check_buildbots, "Check buildbots are good"),
-        Task(check_cpython_repo_is_clean, "Checking git repository is clean"),
-        Task(preapre_temporary_branch, "Checking out a temporary release branch"),
+        Task(check_cpython_repo_branch, "Checking CPython repository branch"),
+        Task(check_cpython_repo_age, "Checking CPython repository age"),
+        Task(check_cpython_repo_is_clean, "Checking CPython repository is clean"),
+        *(
+            [Task(check_magic_number, "Checking the magic number is up-to-date")]
+            if magic
+            else []
+        ),
+        Task(prepare_temporary_branch, "Checking out a temporary release branch"),
         Task(run_blurb_release, "Run blurb release"),
-        Task(check_cpython_repo_is_clean, "Checking git repository is clean"),
+        Task(check_cpython_repo_is_clean, "Checking CPython repository is clean"),
         Task(prepare_pydoc_topics, "Preparing pydoc topics"),
         Task(bump_version, "Bump version"),
-        Task(check_cpython_repo_is_clean, "Checking git repository is clean"),
+        Task(bump_version_in_docs, "Bump version in docs"),
+        Task(check_cpython_repo_is_clean, "Checking CPython repository is clean"),
         Task(run_autoconf, "Running autoconf"),
-        Task(check_cpython_repo_is_clean, "Checking git repository is clean"),
-        Task(check_pyspecific, "Checking pyspecific"),
-        Task(check_cpython_repo_is_clean, "Checking git repository is clean"),
+        Task(check_cpython_repo_is_clean, "Checking CPython repository is clean"),
         Task(create_tag, "Create tag"),
         Task(push_to_local_fork, "Push new tags and branches to private fork"),
-        Task(
-            start_build_of_source_and_docs,
-            "Start the builds for source and docs artifacts",
-        ),
+        Task(start_build_release, "Start the build-release workflow"),
+        Task(start_windows_build, "Start the Windows build"),
         Task(
             send_email_to_platform_release_managers,
             "Platform release managers have been notified of the commit SHA",
         ),
-        Task(
-            wait_for_source_and_docs_artifacts,
-            "Wait for source and docs artifacts to build",
-        ),
+        Task(wait_for_build_release, "Wait for build-release workflow"),
+        Task(check_doc_unreleased_version, "Check docs for `(unreleased)`"),
         Task(build_sbom_artifacts, "Building SBOM artifacts"),
-        Task(sign_source_artifacts, "Sign source artifacts"),
-        Task(upload_files_to_server, "Upload files to the PSF server"),
+        *([] if no_gpg else [Task(sign_source_artifacts, "Sign source artifacts")]),
+        Task(
+            upload_files_to_downloads_server, "Upload files to the PSF downloads server"
+        ),
         Task(place_files_in_download_folder, "Place files in the download folder"),
         Task(upload_docs_to_the_docs_server, "Upload docs to the PSF docs server"),
         Task(unpack_docs_in_the_docs_server, "Place docs files in the docs folder"),
         Task(wait_until_all_files_are_in_folder, "Wait until all files are ready"),
-        Task(create_release_object_in_db, "The django release object has been created"),
+        Task(create_release_object_in_db, "The Django release object has been created"),
         Task(post_release_merge, "Merge the tag into the release branch"),
         Task(branch_new_versions, "Branch out new versions and prepare main branch"),
         Task(post_release_tagging, "Final touches for the release"),
@@ -1213,13 +1529,15 @@ fix these things in this script so it also support your platform.
         Task(remove_temporary_branch, "Removing temporary release branch"),
         Task(run_add_to_python_dot_org, "Add files to python.org download page"),
         Task(purge_the_cdn, "Purge the CDN of python.org/downloads"),
-        Task(modify_the_release_to_the_prerelease_pages, "Modify the pre-release page"),
+        Task(announce_release, "Announce the release"),
     ]
     automata = ReleaseDriver(
         git_repo=args.repo,
-        release_tag=release_mod.Tag(args.release),
+        release_tag=release_tag,
         api_key=auth_key,
         ssh_user=args.ssh_user,
+        sign_gpg=not no_gpg,
+        ssh_key=args.ssh_key,
         tasks=tasks,
     )
     automata.run()

@@ -21,52 +21,125 @@ When signing is enabled (any value besides "Unsigned"), authorised approvers wil
 will need to approve each stage that requires the signing certificate (typically three).
 This helps prevent "surprise" builds from using the official certificate.
 
-Some additional points to be aware of:
-
-* packages are not automatically published to the Microsoft Store
-* successful builds should be retained by selecting "Retain" under the "..." menu in the top-right
-
-The `msixupload` artifacts should be uploaded to the Microsoft Store at
-https://partner.microsoft.com/en-us/dashboard/apps-and-games/overview.
-Access to this site is very limited.
-We also usually update the screenshots so that the version information they show matches the release.
-
+Successful builds should be retained by selecting "Retain" under the "..." menu in the top-right.
 Azure DevOps no longer has a per-pipeline option for retention,
 and so the only way to permanently retain a build is to manually select the "Retain" option.
 Without this, the build records will be lost after 30 days.
 
 ## Finding/updating certificates
 
-The code signing certificate is stored in Azure Key Vault, and is authenticated using the
-variables in a Variable group called CPythonSign. The variable group is what triggers approvals.
+For code signing, we use [Azure Trusted Signing](https://learn.microsoft.com/en-us/azure/trusted-signing/overview).
+This service belongs to the PSF's Azure subscription and is paid for on a monthly basis.
+When we send files for signing, it uploads a manifest (hash) of the file rather than the file itself,
+and then receives a signature that can be embedded into the target file.
+
+Authentication to Azure currently uses an [Entra app registration](https://learn.microsoft.com/en-us/entra/identity-platform/quickstart-register-app)
+rather than OIDC (which is available, and may be switched to in future).
+The authentication details are stored as private variables in a Variable group called CPythonSign.
+Referencing this variable group is what triggers approvals during the build.
 The group is at https://dev.azure.com/Python/cpython/_library?itemType=VariableGroups&view=VariableGroupView&variableGroupId=1&path=CPythonSign
-A second group called CPythonTestSign exists without approvals, but only has access to a test signing certificate.
 
 The five variables in the Variable Group identify the Entra ID
-[App registration](https://learn.microsoft.com/en-us/entra/identity-platform/quickstart-register-app) with access,
+ with access,
 and the name of the certificate to use.
 
-* `KeyVaultApplication` - the "Application (client) ID" of the App registration
-* `KeyVaultDirectory` - the "Directory (tenant) ID" of the App registration
-* `KeyVaultSecret` - the current "Client secret" of the App registration
-* `KeyVaultUri` - the base `https://*.vault.azure.net/` URI of the Key Vault
-* `KeyVaultCertificateName` - the name of the certificate. This is not a secret
+* `TrustedSigningClientId` - the "Application (client) ID" of the App registration
+* `TrustedSigningTenantId` - the "Directory (tenant) ID" of the App registration
+* `TrustedSigningSecret` - the current "Client secret" of the App registration
+* `TrustedSigningUri` - the endpoint of the Trusted Signing service (provided by Azure)
+* `TrustedSigningAccount` - the name of our Trusted Signing account, "pythondev". This is not a secret
+* `TrustedSigningCertificateName` - the name of our certificate profile. This is not a secret
 
-The Key Vault should be configured to use Azure role-based access control (soon to be the only option),
-and the App registration should have the "Key Vault Certificate User" and "Key Vault Crypto User" roles.
-The trusted owner of the Key Vault should have the "Owner" role, but the App registration should not.
+Certificates are renewed daily,
+and as such it is no longer useful to reference the "thumbprint" (SHA1 hash) of the certificate.
+Instead, to trust all of our releases in restricted scenarios,
+you need to first trust one of the certificates in the certification path
+and then check for EKU `1.3.6.1.4.1.311.97.608394634.79987812.305991749.578777327`,
+which represents our signing account,
+or Subject `CN=Python Software Foundation,O=Python Software Foundation,L=Beaverton,S=Oregon,C=US`.
 
-To upload a new code signing certificate (which will be provided by the PSF),
-you need the certificate in encrypted .pfx format.
-This can then be uploaded directly through the Azure Portal into the Key Vault along with the passphrase.
-If reusing an existing Key Vault, upload it as a new version of the existing certificate.
-If it is uploaded as a new certificate, the Variable Group must be updated.
+TODO: Reference/link to documentation on verifying certificates with tools.
 
-GPG signature generation uses a GPG key stored in the Secure Files library.
-This can be found at https://dev.azure.com/Python/cpython/_library?itemType=SecureFiles
-Regardless of who triggers the build, the signatures will be attributed to whoever's key is used.
-The passphrase for the key is a secure build variable,
-and can be modified by editing the build definition and selecting **Variables**.
-(TODO: Move the passphrase and reference to the file into the CPythonSign variable group.)
+Note that regular signing checks (such as `signtool.exe verify /pa python.exe`)
+and malware scans will treat the files as correctly signed.
+It's only more complicated to verify that it was signed _specifically_ with our cert.
+
+## Auto-start ARM64 VM
+
+Until Azure Pipelines offers ARM64 machines as standard, we use a custom VM to run PGO profiling.
+This VM is hosted on Savannah's subscription and is automatically launched by the start-arm64vm.yml stage.
+
+To replicate the configuration for a new subscription or VM, here are the steps:
+
+* Visit https://dev.azure.com/Python/cpython/_settings/adminservices to update/create an
+  Azure Resource Manager connection using Workload Identity Federation (a.k.a. OIDC).
+  Under **Security** → **Pipeline permissions**, grant `Windows-Release` access to the connection.
+* Create two custom roles in your Azure Subscription. The full JSON for each role is below,
+  and can be uploaded to the Azure Portal as a starting point for the role.
+* Assign the "VM Restarter" role to the service principal/account used for WIF *on the resource group*
+* Assign the "VM Updater" role to the service principal *on the VM*. This allows the VM to be updated,
+  but does not allow the workflow permission to create new VMs.
+* Visit https://dev.azure.com/Python/cpython/_settings/agentqueues?queueId=24&view=agents and click
+  "New agent" to get the download URL for the Azure Pipelines agent. Extract onto the VM an run `config.cmd`.
+  Give `https://dev.azure.com/Python` as the server URL.
+* Visit https://dev.azure.com/Python/_usersSettings/tokens to create a PAT with "Agent Pools (Read & manage)"
+  scope and paste it into the VM's config script when prompted.
+* Give "Windows ARM64" as the pool name; any (unique) agent name is okay.
+* Set `ServiceConnection`, `ResourceGroup`, and `VMName` in [start-arm64vm.yml](start-arm64vm.yml).
+* Ensure Git is installed on the VM and you're ready to run.
+
+The VM Restarter role (manually set the assignable scopes to your subscription after uploading to the portal):
+
+```json
+{
+    "properties": {
+        "roleName": "VM Restarter",
+        "description": "Allows starting, stopping, and scheduling of VMs.",
+        "assignableScopes": [],
+        "permissions": [
+            {
+                "actions": [
+                    "Microsoft.Resources/subscriptions/resourceGroups/read",
+                    "Microsoft.Compute/virtualMachines/read",
+                    "Microsoft.Compute/virtualMachines/start/action",
+                    "Microsoft.Compute/virtualMachines/powerOff/action",
+                    "Microsoft.Compute/virtualMachines/restart/action",
+                    "Microsoft.Compute/virtualMachines/deallocate/action",
+                    "Microsoft.DevTestLab/schedules/delete",
+                    "Microsoft.DevTestLab/schedules/read",
+                    "Microsoft.DevTestLab/schedules/write",
+                    "Microsoft.DevTestLab/schedules/Execute/action",
+                    "Microsoft.DevTestLab/schedules/Retarget/action"
+                ],
+                "notActions": [],
+                "dataActions": [],
+                "notDataActions": []
+            }
+        ]
+    }
+}
+```
+
+The VM Updater role:
+
+```json
+{
+    "properties": {
+        "roleName": "VM Updater",
+        "description": "Allows creating or modifying VMs.",
+        "assignableScopes": [],
+        "permissions": [
+            {
+                "actions": [
+                    "Microsoft.Compute/virtualMachines/write"
+                ],
+                "notActions": [],
+                "dataActions": [],
+                "notDataActions": []
+            }
+        ]
+    }
+}
+```
 
 (Further documentation to be added as we find out what ought to be documented.)

@@ -1,4 +1,5 @@
 parameters:
+  BuildToPackage: current
   DoFreethreaded: false
   SigningCertificate: ''
   Artifacts: []
@@ -13,35 +14,49 @@ steps:
     condition: and(succeeded(), not(variables['SigningDescription']))
 
   - ${{ each a in parameters.Artifacts }}:
-    - download: current
-      artifact: ${{ a.artifact }}
+    - task: DownloadPipelineArtifact@2
       displayName: 'Download artifact: ${{ a.artifact }}'
+      inputs:
+        ${{ if eq(parameters.BuildToPackage, 'current') }}:
+          buildType: current
+        ${{ else }}:
+          buildType: specific
+          buildVersionToDownload: specific
+          project: $(resources.pipeline.build_to_package.projectId)
+          pipeline: $(resources.pipeline.build_to_package.pipelineId)
+          runId: $(resources.pipeline.build_to_package.runID)
+        artifact: ${{ a.artifact }}
+        ${{ if a.target }}:
+          targetPath: ${{ a.target }}
+        ${{ else }}:
+          targetPath: $(Pipeline.Workspace)\${{ a.artifact }}
 
-    - ${{ if a.target }}:
-      - task: CopyFiles@2
-        displayName: 'Move ${{ a.artifact }} files'
-        inputs:
-          sourceFolder: $(Pipeline.Workspace)\${{ a.artifact }}
-          targetFolder: ${{ a.target }}
-          overwrite: false
-
-  - ${{ if parameters.SigningCertificate }}:
-    - powershell: |
-        copy $(Py_OutDir)\amd64\Activate.ps1 Lib\venv\scripts\common\Activate.ps1 -Force
-      displayName: 'Copy signed files into sources'
+    # Assuming we'll always run the amd64 build
+    - ${{ if eq(a.artifact, 'bin_amd64') }}:
+      - powershell: >
+          copy
+          "${env:TARGET_PATH}\Activate.ps1"
+          "$(Build.SourcesDirectory)\Lib\venv\scripts\common\Activate.ps1"
+          -Force
+          -Verbose
+        displayName: 'Copy signed files into sources'
+        env:
+          ${{ if a.target }}:
+            TARGET_PATH: ${{ a.target }}
+          ${{ else }}:
+            TARGET_PATH: $(Pipeline.Workspace)\${{ a.artifact }}
 
   - script: |
+      call PCbuild\find_python.bat "%PYTHON%"
       call Tools\msi\get_externals.bat
-      call PCbuild\find_python.bat
-      echo ##vso[task.setvariable variable=PYTHON]%PYTHON%
       call PCbuild\find_msbuild.bat
+      echo ##vso[task.setvariable variable=PYTHON]%PYTHON%
       echo ##vso[task.setvariable variable=MSBUILD]%MSBUILD%
+      %PYTHON% -m ensurepip
     displayName: 'Get external dependencies'
-
-  - script: |
-      %PYTHON% -m pip install blurb
-      %PYTHON% -m blurb merge -f Misc\NEWS
-    displayName: 'Merge NEWS file'
+    env:
+      PYTHON: $(Build.BinariesDirectory)\win32\python.exe
+      PYTHONHOME: $(Build.SourcesDirectory)
 
   - powershell: |
       ("/p:Py_OutDir=" + $env:BUILD_BINARIESDIRECTORY) | Out-File msbuild.rsp -Encoding UTF8
@@ -57,22 +72,20 @@ steps:
       displayName: 'Add Include_freethreaded to response file'
 
   - ${{ if parameters.SigningCertificate }}:
-    - task: DotNetCoreCLI@2
-      inputs:
-        command: 'custom'
-        custom: 'tool'
-        arguments: 'install --global azuresigntool'
-      displayName: Install AzureSignTool
+    - template: sign-files.yml
+      parameters:
+        Include: ''
+        ExportCommand: SignCommand
+        SigningCertificate: ${{ parameters.SigningCertificate }}
+        # WiX never moved on from signtool.exe, so we'll use that here
+        InstallLegacyTool: true
 
     - powershell: |
-        $signcmd = 'AzureSignTool sign -kvu "$(KeyVaultUri)" ' + `
-                   '-kvi "$(KeyVaultApplication)" -kvt "$(KeyVaultDirectory)" -kvs "$(KeyVaultSecret)" ' + `
-                   '-tr http://timestamp.digicert.com/ -td sha256 ' + `
-                   '-kvc "$(KeyVaultCertificateName)" -d "$(SigningDescription)" -fd sha256'
-        $signcmd = $signcmd -replace '"', '\"'
-        "/p:_SignCommand=""$signcmd""" | Out-File $env:ResponseFile -Append -Encoding UTF8
-      displayName: 'Inject signing command into response file'
+        $cmd = $env:SignCommand -replace '"', '\"'
+        "/p:_SignCommand=""$cmd""" | Out-File $env:ResponseFile -Append -Encoding UTF8
+      displayName: 'Inject sign command into response file'
       env:
+        SignCommand: $(SignCommand)
         ResponseFile: $(ResponseFile)
 
   - script: |
@@ -80,6 +93,12 @@ steps:
     displayName: 'Build launcher installer'
     env:
       Platform: x86
+      # Only need the variable here for msi.props to detect
+      SigningCertificate: ${{ parameters.SigningCertificate }}
+      ${{ if parameters.SigningCertificate }}:
+        AZURE_TENANT_ID: $(TrustedSigningTenantId)
+        AZURE_CLIENT_ID: $(TrustedSigningClientId)
+        AZURE_CLIENT_SECRET: $(TrustedSigningClientSecret)
 
   - ${{ each b in parameters.Bundles }}:
     - script: |
@@ -87,11 +106,17 @@ steps:
       displayName: 'Build ${{ b.bundle }} installer'
       env:
         Platform: ${{ b.Platform }}
-        PYTHON: $(Pipeline.Workspace)\${{ b.PythonForBuild }}\python.exe
-        PythonForBuild: $(Pipeline.Workspace)\${{ b.PythonForBuild }}\python.exe
+        PYTHON: ${{ b.PythonForBuild }}\python.exe
+        PythonForBuild: ${{ b.PythonForBuild }}\python.exe
         PYTHONHOME: $(Build.SourcesDirectory)
         ${{ if b.TclTkArtifact }}:
           TclTkLibraryDir: $(Pipeline.Workspace)\${{ b.TclTkArtifact }}
+        # Only need the variable here for msi.props to detect
+        SigningCertificate: ${{ parameters.SigningCertificate }}
+        ${{ if parameters.SigningCertificate }}:
+          AZURE_TENANT_ID: $(TrustedSigningTenantId)
+          AZURE_CLIENT_ID: $(TrustedSigningClientId)
+          AZURE_CLIENT_SECRET: $(TrustedSigningClientSecret)
 
   - powershell: |
       del $env:ResponseFile -ErrorAction Continue
@@ -117,15 +142,20 @@ steps:
     displayName: 'Clone the python/release-tools repository'
 
   - powershell: >
-      & $(Python)
+      & $(${env:Python}.Trim('"'))
       "$(Pipeline.Workspace)\release-tools\sbom.py"
       "--cpython-source-dir=$(Build.SourcesDirectory)"
       $(gci -r "$(Build.ArtifactStagingDirectory)\msi\**\python-*.exe")
     workingDirectory: $(Build.BinariesDirectory)
+    condition: and(succeeded(), not(variables['SkipSBOM']))
     displayName: 'Create SBOMs for binaries'
+    env:
+      PYTHON: $(Build.BinariesDirectory)\win32\python.exe
+      PYTHONHOME: $(Build.SourcesDirectory)
 
   - task: CopyFiles@2
     displayName: 'Layout Artifact: sbom'
+    condition: and(succeeded(), not(variables['SkipSBOM']))
     inputs:
       sourceFolder: $(Build.ArtifactStagingDirectory)\msi
       targetFolder: $(Build.ArtifactStagingDirectory)\sbom
@@ -140,6 +170,7 @@ steps:
 
   - task: PublishBuildArtifacts@1
     displayName: 'Publish Artifact: sbom'
+    condition: and(succeeded(), not(variables['SkipSBOM']))
     inputs:
       PathtoPublish: '$(Build.ArtifactStagingDirectory)\sbom'
       ArtifactName: sbom

@@ -4,10 +4,41 @@ import pathlib
 import random
 import re
 import unittest.mock
+from pathlib import Path
+from typing import Any
 
 import pytest
+from pytest_mock import MockerFixture
 
 import sbom
+
+
+@pytest.mark.parametrize(
+    ["value", "expected"],
+    [
+        ("abc", "abc"),
+        ("path/name", "path-name"),
+        ("SPDXRef-PACKAGE-pip", "SPDXRef-PACKAGE-pip"),
+        ("SPDXRef-PACKAGE-cpython", "SPDXRef-PACKAGE-cpython"),
+        ("SPDXRef-PACKAGE-urllib3", "SPDXRef-PACKAGE-urllib3"),
+    ],
+)
+def test_spdx_id(value: str, expected: str) -> None:
+    assert sbom.spdx_id(value) == expected
+    # Check we get the same value next time
+    assert sbom.spdx_id(value) == expected
+
+
+def test_spdx_id_collisions() -> None:
+    sbom._SPDX_IDS_TO_VALUES = {}  # Reset the cache.
+    assert (
+        sbom.spdx_id("SPDXRef-FILE-Lib/collections.py")
+        == "SPDXRef-FILE-Lib-collections.py"
+    )
+    assert (
+        sbom.spdx_id("SPDXRef-FILE-Lib/_collections.py")
+        == "SPDXRef-FILE-Lib-collections.py-fc43043d"
+    )
 
 
 @pytest.mark.parametrize(
@@ -24,11 +55,13 @@ import sbom
         ),
     ],
 )
-def test_calculate_package_verification_code(package_sha1s, package_verification_code):
+def test_calculate_package_verification_code(
+    package_sha1s: list[str], package_verification_code: str
+) -> None:
     # Randomize because PackageVerificationCode is deterministic.
     random.shuffle(package_sha1s)
 
-    input_sbom = {
+    input_sbom: Any = {
         "files": [
             {
                 "SPDXID": f"SPDXRef-FILE-{package_sha1}",
@@ -54,11 +87,11 @@ def test_calculate_package_verification_code(package_sha1s, package_verification
     }
 
 
-def test_normalization():
+def test_normalization() -> None:
     # Test that arbitrary JSON data can be normalized.
     # Normalization doesn't have to make too much sense,
     # only needs to be reproducible.
-    data = {
+    data: Any = {
         "a": [1, 2, 3, {"b": [4, "c", [7, True, "2", {}]]}],
         # This line tests that inner structures are sorted first.
         "b": [[1, 2, "b"], [2, 1, "a"]],
@@ -70,7 +103,7 @@ def test_normalization():
     }
 
 
-def test_fetch_project_metadata_from_pypi(mocker):
+def test_fetch_project_metadata_from_pypi(mocker: MockerFixture) -> None:
     mock_urlopen = mocker.patch("sbom.urlopen")
     mock_urlopen.return_value = unittest.mock.Mock()
 
@@ -82,7 +115,6 @@ def test_fetch_project_metadata_from_pypi(mocker):
                 {
                     "digests": {
                         "blake2b_256": "94596638090c25e9bc4ce0c42817b5a234e183872a1129735a9330c472cc2056",
-                        "md5": "1331aabb4d1a2677f493effeebda3605",
                         "sha256": "ea9bd1a847e8c5774a5777bb398c19e80bcd4e2aa16a4b301b718fe6f593aba2",
                     },
                     "filename": "pip-24.0.tar.gz",
@@ -92,7 +124,6 @@ def test_fetch_project_metadata_from_pypi(mocker):
                 {
                     "digests": {
                         "blake2b_256": "8a6a19e9fe04fca059ccf770861c7d5721ab4c2aebc539889e97c7977528a53b",
-                        "md5": "74e3c5e4082113b1239ca0e9abfd1e82",
                         "sha256": "ba0d021a166865d2265246961bec0152ff124de910c5cc39f1156ce3fa7c69dc",
                     },
                     "filename": "pip-24.0-py3-none-any.whl",
@@ -132,8 +163,22 @@ def test_fetch_project_metadata_from_pypi(mocker):
     )
 
 
-def test_create_cpython_sbom():
-    sbom_data = {"packages": []}
+def test_remove_pip_from_sbom() -> None:
+    # Arrange
+    with (Path(__file__).parent / "sbom" / "sbom-with-pip.json").open() as f:
+        sbom_data = json.load(f)
+    with (Path(__file__).parent / "sbom" / "sbom-with-pip-removed.json").open() as f:
+        expected = json.load(f)
+
+    # Act
+    sbom.remove_pip_from_sbom(sbom_data)
+
+    # Assert
+    assert sbom_data == expected
+
+
+def test_create_cpython_sbom() -> None:
+    sbom_data: Any = {"packages": []}
 
     artifact_path = str(pathlib.Path(__file__).parent / "fake-artifact.txt")
     sbom.create_cpython_sbom(
@@ -199,9 +244,9 @@ def test_create_cpython_sbom():
     ],
 )
 def test_create_cpython_sbom_pre_release_download_location(
-    cpython_version, download_location
-):
-    sbom_data = {"packages": []}
+    cpython_version: str, download_location: str
+) -> None:
+    sbom_data: Any = {"packages": []}
 
     artifact_path = str(pathlib.Path(__file__).parent / "fake-artifact.txt")
     sbom.create_cpython_sbom(

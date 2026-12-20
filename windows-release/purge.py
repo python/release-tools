@@ -53,14 +53,6 @@ FILES = [
     "test_pdb.msi",
     "tools.msi",
     "ucrt.msi",
-    "Windows6.0-KB2999226-x64.msu",
-    "Windows6.0-KB2999226-x86.msu",
-    "Windows6.1-KB2999226-x64.msu",
-    "Windows6.1-KB2999226-x86.msu",
-    "Windows8.1-KB2999226-x64.msu",
-    "Windows8.1-KB2999226-x86.msu",
-    "Windows8-RT-KB2999226-x64.msu",
-    "Windows8-RT-KB2999226-x86.msu",
 ]
 PATHS = [
     f"python-{m.group(0)}.exe",
@@ -81,6 +73,6 @@ PATHS = PATHS + [p + ".asc" for p in PATHS]
 print("Purged:")
 for n in PATHS:
     u = URL + n
-    with urlopen(Request(u, method="PURGE", headers={"Fastly-Soft-Purge": 1})) as r:
+    with urlopen(Request(u, method="PURGE", headers={"Fastly-Soft-Purge": "1"})) as r:
         r.read()
     print("  ", u)

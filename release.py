@@ -11,6 +11,7 @@ from __future__ import annotations
 import datetime
 import glob
 import hashlib
+import json
 import optparse
 import os
 import re
@@ -19,15 +20,135 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.request
+from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
-from typing import Any, Callable, Generator, Self
+from dataclasses import dataclass
+from functools import cache
+from pathlib import Path
+from typing import (
+    Any,
+    Literal,
+    Protocol,
+    Self,
+    overload,
+)
+from urllib.request import urlopen
 
 COMMASPACE = ", "
 SPACE = " "
 tag_cre = re.compile(r"(\d+)(?:\.(\d+)(?:\.(\d+))?)?(?:([ab]|rc)(\d+))?$")
 
 
-# Ideas stolen from Mailman's release script, Lib/tokens.py and welease
+class ReleaseShelf(Protocol):
+    def close(self) -> None: ...
+
+    @overload
+    def get(self, key: Literal["finished"], default: bool | None = None) -> bool: ...
+
+    @overload
+    def get(
+        self, key: Literal["completed_tasks"], default: list[Task] | None = None
+    ) -> list[Task]: ...
+
+    @overload
+    def get(self, key: Literal["gpg_key"], default: str | None = None) -> str: ...
+
+    @overload
+    def get(self, key: Literal["git_repo"], default: Path | None = None) -> Path: ...
+
+    @overload
+    def get(self, key: Literal["auth_info"], default: str | None = None) -> str: ...
+
+    @overload
+    def get(self, key: Literal["ssh_user"], default: str | None = None) -> str: ...
+
+    @overload
+    def get(
+        self, key: Literal["ssh_key"], default: str | None = None
+    ) -> str | None: ...
+
+    @overload
+    def get(self, key: Literal["sign_gpg"], default: bool | None = None) -> bool: ...
+
+    @overload
+    def get(
+        self, key: Literal["security_release"], default: bool | None = None
+    ) -> bool: ...
+
+    @overload
+    def get(self, key: Literal["release"], default: Tag | None = None) -> Tag: ...
+
+    @overload
+    def __getitem__(self, key: Literal["finished"]) -> bool: ...
+
+    @overload
+    def __getitem__(self, key: Literal["completed_tasks"]) -> list[Task]: ...
+
+    @overload
+    def __getitem__(self, key: Literal["gpg_key"]) -> str: ...
+
+    @overload
+    def __getitem__(self, key: Literal["git_repo"]) -> Path: ...
+
+    @overload
+    def __getitem__(self, key: Literal["auth_info"]) -> str: ...
+
+    @overload
+    def __getitem__(self, key: Literal["ssh_user"]) -> str: ...
+
+    @overload
+    def __getitem__(self, key: Literal["ssh_key"]) -> str | None: ...
+
+    @overload
+    def __getitem__(self, key: Literal["sign_gpg"]) -> bool: ...
+
+    @overload
+    def __getitem__(self, key: Literal["security_release"]) -> bool: ...
+
+    @overload
+    def __getitem__(self, key: Literal["release"]) -> Tag: ...
+
+    @overload
+    def __setitem__(self, key: Literal["finished"], value: bool) -> None: ...
+
+    @overload
+    def __setitem__(
+        self, key: Literal["completed_tasks"], value: list[Task]
+    ) -> None: ...
+
+    @overload
+    def __setitem__(self, key: Literal["gpg_key"], value: str) -> None: ...
+
+    @overload
+    def __setitem__(self, key: Literal["git_repo"], value: Path) -> None: ...
+
+    @overload
+    def __setitem__(self, key: Literal["auth_info"], value: str) -> None: ...
+
+    @overload
+    def __setitem__(self, key: Literal["ssh_user"], value: str) -> None: ...
+
+    @overload
+    def __setitem__(self, key: Literal["ssh_key"], value: str | None) -> None: ...
+
+    @overload
+    def __setitem__(self, key: Literal["sign_gpg"], value: bool) -> None: ...
+
+    @overload
+    def __setitem__(self, key: Literal["security_release"], value: bool) -> None: ...
+
+    @overload
+    def __setitem__(self, key: Literal["release"], value: Tag) -> None: ...
+
+
+@dataclass
+class Task:
+    function: Callable[[ReleaseShelf], None]
+    description: str
+
+    def __call__(self, db: ReleaseShelf) -> Any:
+        return getattr(self, "function")(db)
 
 
 class Tag:
@@ -72,7 +193,9 @@ class Tag:
 
     @property
     def branch(self) -> str:
-        return "main" if self.is_alpha_release else f"{self.major}.{self.minor}"
+        if self.is_alpha_release or self.is_feature_freeze_release:
+            return "main"
+        return f"{self.major}.{self.minor}"
 
     @property
     def is_alpha_release(self) -> bool:
@@ -87,12 +210,31 @@ class Tag:
         return self.level == "b" and self.serial == 1
 
     @property
+    def is_security_release(self) -> bool:
+        url = "https://peps.python.org/api/release-cycle.json"
+        with urlopen(url) as response:
+            data = json.loads(response.read())
+        return str(data[self.basic_version]["status"]) == "security"
+
+    @property
     def nickname(self) -> str:
         return self.text.replace(".", "")
 
     @property
     def gitname(self) -> str:
         return "v" + self.text
+
+    @property
+    def long_name(self) -> str:
+        if self.is_final:
+            return self.text
+
+        level = {
+            "a": "alpha",
+            "b": "beta",
+            "rc": "release candidate",
+        }[self.level]
+        return f"{self.normalized()} {level} {self.serial}"
 
     def next_minor_release(self) -> Self:
         return self.__class__(f"{self.major}.{int(self.minor)+1}.0a0")
@@ -113,6 +255,21 @@ class Tag:
             int(proc.stdout.decode().strip()), tz=datetime.timezone.utc
         )
 
+    @property
+    def includes_docs(self) -> bool:
+        """True if docs should be included in the release"""
+        return self.is_final or self.is_release_candidate
+
+    @property
+    def doc_version(self) -> str:
+        """Text used for notes in docs like 'Added in x.y'"""
+        # - ignore levels (alpha/beta/rc are preparation for the full release)
+        # - use just X.Y for patch 0
+        if self.patch == 0:
+            return f"{self.major}.{self.minor}"
+        else:
+            return f"{self.major}.{self.minor}.{self.patch}"
+
 
 def error(*msgs: str) -> None:
     print("**ERROR**", file=sys.stderr)
@@ -122,7 +279,7 @@ def error(*msgs: str) -> None:
 
 
 def run_cmd(
-    cmd: list[str] | str, silent: bool = False, shell: bool = False, **kwargs: Any
+    cmd: Sequence[str] | str, silent: bool = False, shell: bool = False, **kwargs: Any
 ) -> None:
     if shell:
         cmd = SPACE.join(cmd)
@@ -137,14 +294,24 @@ def run_cmd(
         error(f"{cmd} failed")
 
 
-readme_re = re.compile(r"This is Python version [23]\.\d").match
+def ask_question(question: str) -> bool:
+    answer = ""
+    print(question)
+    while answer not in ("yes", "no"):
+        answer = input("Enter yes or no: ")
+        if answer == "yes":
+            return True
+        elif answer == "no":
+            return False
+        else:
+            print("Please enter yes or no.")
+    return True
 
-root = None
+
+readme_re = re.compile(r"This is Python version 3\.\d").match
 
 
 def chdir_to_repo_root() -> str:
-    global root
-
     # find the root of the local CPython repo
     # note that we can't ask git, because we might
     # be in an exported directory tree!
@@ -172,12 +339,8 @@ def chdir_to_repo_root() -> str:
                     return False
             return True
 
-        if not (
-            test_first_line("README", readme_re)
-            or test_first_line("README.rst", readme_re)
-        ):
+        if not test_first_line("README.rst", readme_re):
             continue
-
         if not test_first_line("LICENSE", "A. HISTORY OF THE SOFTWARE".__eq__):
             continue
         if not os.path.exists("Include/Python.h"):
@@ -256,13 +419,16 @@ def get_arg_parser() -> optparse.OptionParser:
 
 
 def constant_replace(
-    fn: str, updated_constants: str, comment_start: str = "/*", comment_end: str = "*/"
+    filename: str,
+    updated_constants: str,
+    comment_start: str = "/*",
+    comment_end: str = "*/",
 ) -> None:
     """Inserts in between --start constant-- and --end constant-- in a file"""
     start_tag = comment_start + "--start constants--" + comment_end
     end_tag = comment_start + "--end constants--" + comment_end
-    with open(fn, encoding="ascii") as infile, open(
-        fn + ".new", "w", encoding="ascii"
+    with open(filename, encoding="ascii") as infile, open(
+        filename + ".new", "w", encoding="ascii"
     ) as outfile:
         found_constants = False
         waiting_for_end = False
@@ -280,12 +446,24 @@ def constant_replace(
             else:
                 outfile.write(line)
     if not found_constants:
-        error(f"Constant section delimiters not found: {fn}")
-    os.rename(fn + ".new", fn)
+        error(f"Constant section delimiters not found: {filename}")
+    os.rename(filename + ".new", filename)
 
 
-def tweak_patchlevel(tag: Tag, done: bool = False) -> None:
-    print("Updating Include/patchlevel.h...", end=" ")
+def get_version_suffix(tag: Tag, done: bool = False) -> str:
+    # 3.15+ uses "+dev" for PEP 440 local-version compliance;
+    # 3.14 and earlier keep the bare "+" suffix.
+    if done:
+        suffix = "+dev" if tag.as_tuple() >= (3, 15) else "+"
+    else:
+        suffix = ""
+    return suffix
+
+
+def tweak_patchlevel(
+    tag: Tag, filename: str = "Include/patchlevel.h", done: bool = False
+) -> None:
+    print(f"Updating {filename}...", end=" ")
     template = '''
 #define PY_MAJOR_VERSION\t{tag.major}
 #define PY_MINOR_VERSION\t{tag.minor}
@@ -302,12 +480,81 @@ def tweak_patchlevel(tag: Tag, done: bool = False) -> None:
         "rc": "PY_RELEASE_LEVEL_GAMMA",
         "f": "PY_RELEASE_LEVEL_FINAL",
     }[tag.level]
-    new_constants = template.format(
-        tag=tag, level_def=level_def, plus=done and "+" or ""
-    )
+    plus = get_version_suffix(tag, done=done)
+    new_constants = template.format(tag=tag, level_def=level_def, plus=plus)
     if tag.as_tuple() >= (3, 7, 0, "a", 3):
         new_constants = new_constants.expandtabs()
-    constant_replace("Include/patchlevel.h", new_constants)
+    constant_replace(filename, new_constants)
+    print("done")
+
+
+@cache
+def get_pep_number(version: str) -> str:
+    """Fetch PEP number for a Python version from peps.python.org.
+
+    Returns the PEP number as a string, or "TODO" if not found.
+    """
+    url = "https://peps.python.org/api/release-cycle.json"
+    with urllib.request.urlopen(url, timeout=10) as response:
+        data = json.loads(response.read().decode())
+        if version in data:
+            pep = data[version].get("pep")
+            if pep:
+                return str(pep)
+    return "TODO"
+
+
+def tweak_readme(tag: Tag, filename: str = "README.rst", done: bool = False) -> None:
+    print(f"Updating {filename}...", end=" ")
+    readme = Path(filename)
+
+    # Update first line: "This is Python version X.Y.Z {release_level} N"
+    # and update length of underline in second line to match.
+    lines = readme.read_text().split("\n")
+    this_is = (
+        f"This is Python version {tag.long_name}{get_version_suffix(tag, done=done)}"
+    )
+    underline = "=" * len(this_is)
+    lines[0] = this_is
+    lines[1] = underline
+    content = "\n".join(lines)
+
+    if done:
+        # Post-release only changes the version line; the substitutions below
+        # already ran at bump time, and skipping them avoids the PEP fetch.
+        readme.write_text(content)
+        print("done")
+        return
+
+    DOCS_URL = r"https://docs\.python\.org/"
+    X_Y = r"\d+\.\d+"
+
+    # Replace in: 3.14 <https://docs.python.org/3.14/whatsnew/3.14.html>`_
+    content = re.sub(
+        rf"{X_Y} (<{DOCS_URL}){X_Y}(/whatsnew/){X_Y}(\.html>`_)",
+        rf"{tag.basic_version} \g<1>{tag.basic_version}\g<2>{tag.basic_version}\g<3>",
+        content,
+    )
+
+    # Replace in: `Documentation for Python 3.14 <https://docs.python.org/3.14/>`_
+    content = re.sub(
+        rf"(`Documentation for Python ){X_Y}( <{DOCS_URL}){X_Y}(/>`_)",
+        rf"\g<1>{tag.basic_version}\g<2>{tag.basic_version}\g<3>",
+        content,
+    )
+
+    # Get PEP number for this version
+    pep_number = get_pep_number(tag.basic_version)
+    pep_padded = pep_number.zfill(4) if pep_number != "TODO" else "TODO"
+
+    # Replace in: `PEP 745 <https://peps.python.org/pep-0745/>`__ for Python 3.14
+    content = re.sub(
+        rf"(`PEP )\d+( <https://peps\.python\.org/pep-)\d+(/>`__ for Python ){X_Y}",
+        rf"\g<1>{pep_number}\g<2>{pep_padded}\g<3>{tag.basic_version}",
+        content,
+    )
+
+    readme.write_text(content)
     print("done")
 
 
@@ -315,11 +562,10 @@ def bump(tag: Tag) -> None:
     print(f"Bumping version to {tag}")
 
     tweak_patchlevel(tag)
+    tweak_readme(tag)
 
     extra_work = False
-    # Older releases have a plain text README,
-    # newer releases have README.rst.
-    other_files = ["README.rst", "README", "Misc/NEWS"]
+    other_files = []
     if tag.patch == 0 and tag.level == "a" and tag.serial == 0:
         extra_work = True
         other_files += [
@@ -327,28 +573,40 @@ def bump(tag: Tag) -> None:
             "Doc/tutorial/interpreter.rst",
             "Doc/tutorial/stdlib.rst",
             "Doc/tutorial/stdlib2.rst",
-            "LICENSE",
-            "Doc/license.rst",
-            "PC/pyconfig.h.in",
-            "PCbuild/rt.bat",
+            "Include/internal/pycore_magic_number.h",
+            "PC/launcher.c",
+            "PC/pyconfig.h",
+            ".github/ISSUE_TEMPLATE/bug.yml",
+            ".github/ISSUE_TEMPLATE/crash.yml",
         ]
+
+    if extra_work:
+        print(
+            "\n*** configure.ac will be edited; you must re-run autotools afterwards! ***"
+        )
+
     print("\nManual editing time...")
-    for fn in other_files:
-        if os.path.exists(fn):
-            print(f"Edit {fn}")
-            manual_edit(fn)
+    for filename in other_files:
+        if os.path.exists(filename):
+            print(f"Edit {filename}")
+            manual_edit(filename)
         else:
-            print(f"Skipping {fn}")
+            print(f"Skipping {filename}")
 
     print("Bumped revision")
     if extra_work:
-        print("configure.ac has change; re-run autotools!")
+        if ask_question(
+            "configure.ac has changed; run 'Tools/build/regen-configure.sh'?"
+        ):
+            run_cmd(["Tools/build/regen-configure.sh"])
+        else:
+            print("configure.ac has changed; re-run autotools!")
     print("Please commit and use --tag")
 
 
-def manual_edit(fn: str) -> None:
+def manual_edit(filename: str) -> None:
     editor = os.environ["EDITOR"].split()
-    run_cmd([*editor, fn])
+    run_cmd([*editor, filename])
 
 
 @contextmanager
@@ -411,15 +669,15 @@ def tarball(source: str, clamp_mtime: str) -> None:
     )
     print("Making .tar.xz")
     run_cmd(["tar", "cJf", xz, *repro_options, source])
-    print("Calculating md5 sums")
-    checksum_tgz = hashlib.md5()
+    print("Calculating SHA-256 sums")
+    checksum_tgz = hashlib.sha256()
     with open(tgz, "rb") as data:
         checksum_tgz.update(data.read())
-    checksum_xz = hashlib.md5()
+    checksum_xz = hashlib.sha256()
     with open(xz, "rb") as data:
         checksum_xz.update(data.read())
-    print("  %s  %8s  %s" % (checksum_tgz.hexdigest(), int(os.path.getsize(tgz)), tgz))
-    print("  %s  %8s  %s" % (checksum_xz.hexdigest(), int(os.path.getsize(xz)), xz))
+    print(f"  {checksum_tgz.hexdigest()}  {os.path.getsize(tgz):8}  {tgz}")
+    print(f"  {checksum_xz.hexdigest()}  {os.path.getsize(xz):8}  {xz}")
 
 
 def export(tag: Tag, silent: bool = False, skip_docs: bool = False) -> None:
@@ -454,7 +712,6 @@ def export(tag: Tag, silent: bool = False, skip_docs: bool = False) -> None:
             # extension, touches should not be needed anymore,
             # but keep it for now as a reminder.
             maybe_touchables = [
-                "Include/Python-ast.h",
                 "Include/internal/pycore_ast.h",
                 "Include/internal/pycore_ast_state.h",
                 "Python/Python-ast.c",
@@ -481,18 +738,7 @@ def export(tag: Tag, silent: bool = False, skip_docs: bool = False) -> None:
 
             # Remove files we don't want to ship in tarballs.
             print("Removing VCS .*ignore, .git*, Misc/NEWS.d, et al")
-            for name in (
-                ".gitattributes",
-                ".gitignore",
-                ".hgignore",
-                ".hgeol",
-                ".hgtags",
-                ".hgtouch",
-                ".bzrignore",
-                ".codecov.yml",
-                ".mention-bot",
-                ".travis.yml",
-            ):
+            for name in (".gitattributes", ".gitignore"):
                 try:
                     os.unlink(name)
                 except OSError:
@@ -500,7 +746,7 @@ def export(tag: Tag, silent: bool = False, skip_docs: bool = False) -> None:
 
             # Remove directories we don't want to ship in tarballs.
             run_cmd(["blurb", "export"], silent=silent)
-            for name in (".azure-pipelines", ".git", ".github", ".hg"):
+            for name in (".azure-pipelines", ".git", ".github", "Misc/mypy"):
                 shutil.rmtree(name, ignore_errors=True)
 
         if not skip_docs and (tag.is_final or tag.level == "rc"):
@@ -511,10 +757,6 @@ def export(tag: Tag, silent: bool = False, skip_docs: bool = False) -> None:
             shutil.rmtree("venv", ignore_errors=True)
             shutil.rmtree("build", ignore_errors=True)
             shutil.rmtree("dist", ignore_errors=True)
-            shutil.rmtree("tools/docutils", ignore_errors=True)
-            shutil.rmtree("tools/jinja2", ignore_errors=True)
-            shutil.rmtree("tools/pygments", ignore_errors=True)
-            shutil.rmtree("tools/sphinx", ignore_errors=True)
 
         with pushd(archivename):
             print("Zapping pycs")
@@ -554,11 +796,17 @@ def build_docs() -> str:
         run_cmd([pip, "install", "-r", "Doc/requirements.txt"])
         sphinx_build = os.path.join(venv, "bin", "sphinx-build")
         blurb = os.path.join(venv, "bin", "blurb")
+        docs_env = {
+            **os.environ,
+            "BLURB": blurb,
+            "SPHINXBUILD": sphinx_build,
+            "SPHINXOPTS": "-j10",
+        }
         with pushd("Doc"):
-            run_cmd(
-                ["make", "dist", "SPHINXBUILD=" + sphinx_build, "BLURB=" + blurb],
-                env={**os.environ, "SPHINXOPTS": "-j10"},
-            )
+            run_cmd(("make", "dist-epub"), env=docs_env)
+            run_cmd(("make", "dist-html"), env=docs_env)
+            run_cmd(("make", "dist-texinfo"), env=docs_env)
+            run_cmd(("make", "dist-text"), env=docs_env)
             return os.path.abspath("dist")
 
 
@@ -580,7 +828,7 @@ def upload(tag: Tag, username: str) -> None:
         )
 
 
-def make_tag(tag: Tag) -> bool:
+def make_tag(tag: Tag, *, sign_gpg: bool = True) -> bool:
     # make sure we've run blurb export
     good_files = glob.glob("Misc/NEWS.d/" + str(tag) + ".rst")
     bad_files = list(glob.glob("Misc/NEWS.d/next/*/0*.rst"))
@@ -591,7 +839,7 @@ def make_tag(tag: Tag) -> bool:
             print("There are still reST files in NEWS.d/next/...")
         if not good_files:
             print(f"There is no Misc/NEWS.d/{tag}.rst file.")
-        if input("Are you sure you want to tag? (y/n) > ") not in ("y", "yes"):
+        if not ask_question("Are you sure you want to tag?"):
             print("Aborting.")
             return False
 
@@ -599,26 +847,32 @@ def make_tag(tag: Tag) -> bool:
     if tag.patch > 0:
         if (
             get_output(["git", "name-rev", "--name-only", "HEAD"]).strip().decode()
-            != tag.basic_version
+            != f"branch-{tag}"
         ):
             print("It doesn't look like you're on the correct branch.")
-            if input("Are you sure you want to tag? (y/n) > ").lower() not in (
-                "y",
-                "yes",
-            ):
+            if not ask_question("Are you sure you want to tag?"):
                 print("Aborting.")
                 return False
-    print("Signing tag")
-    uid = os.environ.get("GPG_KEY_FOR_RELEASE")
-    if not uid:
-        print("List of available private keys:")
-        run_cmd(['gpg -K | grep -A 1 "^sec"'], shell=True)
-        uid = input("Please enter key ID to use for signing: ")
-    run_cmd(["git", "tag", "-s", "-u", uid, tag.gitname, "-m", "Python " + str(tag)])
+
+    if sign_gpg:
+        print("Signing tag")
+        uid = os.environ.get("GPG_KEY_FOR_RELEASE")
+        if not uid:
+            print("List of available private keys:")
+            run_cmd(['gpg -K | grep -A 1 "^sec"'], shell=True)
+            uid = input("Please enter key ID to use for signing: ")
+        run_cmd(
+            ["git", "tag", "-s", "-u", uid, tag.gitname, "-m", "Python " + str(tag)]
+        )
+    else:
+        print("Creating tag")
+        run_cmd(["git", "tag", tag.gitname, "-m", "Python " + str(tag)])
+
     return True
 
 
 def done(tag: Tag) -> None:
+    tweak_readme(tag, done=True)
     tweak_patchlevel(tag, done=True)
 
 
