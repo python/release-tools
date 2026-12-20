@@ -236,7 +236,7 @@ jobs:
           make install -j
 
           cd ../installation
-          ./bin/python3 -m test -uall -j4
+          xvfb-run ./bin/python3 -m test -uall -j4
 
   test-docs:
     runs-on: ubuntu-26.04
