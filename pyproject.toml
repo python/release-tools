@@ -1,8 +1,9 @@
-[tool.black]
-target-version = [ "py312" ]
+[project]
+name = "release-tools"
+version = "0"
+requires-python = ">=3.12"
 
 [tool.ruff]
-target-version = "py312"
 fix = true
 lint.select = [
   "C4",     # flake8-comprehensions
@@ -24,6 +25,9 @@ lint.ignore = [
   "E241", # Multiple spaces after ','
   "E501", # Line too long
 ]
+
+[tool.pyproject-fmt]
+generate_python_version_classifiers = false
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
