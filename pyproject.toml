@@ -1,3 +1,6 @@
+[tool.black]
+target-version = [ "py312" ]
+
 [tool.ruff]
 fix = true
 lint.select = [
