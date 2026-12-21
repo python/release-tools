@@ -165,7 +165,7 @@ jobs:
         --single-branch
         https://github.com/$(GitRemote)/cpython.git
         "$(Build.SourcesDirectory)\layout-script"
-      displayName: 'Clone PC/layout script from main'
+      displayName: 'Clone layout script from main'
 
   - task: DownloadPipelineArtifact@2
     displayName: 'Download artifact: $(BinArtifact)'

@@ -47,7 +47,7 @@ jobs:
       BuildToPackage: ${{ parameters.BuildToPackage }}
 
   - powershell: |
-      $d = (.\PCbuild\build.bat -V) | %{ if($_ -match '\s+(\w+):\s*(.+)\s*$') { @{$Matches[1] = $Matches[2];} }};
+      $d = (.\$(PCbuildDir)\build.bat -V) | %{ if($_ -match '\s+(\w+):\s*(.+)\s*$') { @{$Matches[1] = $Matches[2];} }};
       Write-Host "##vso[task.setvariable variable=VersionText]$($d.PythonVersion)"
     displayName: 'Extract version numbers'
 

@@ -17,7 +17,7 @@ parameters:
 - name: LibFFIBuildScript
   displayName: 'Build script'
   type: string
-  default: 'https://github.com/python/cpython/raw/main/PCbuild/prepare_libffi.bat'
+  default: 'https://github.com/python/cpython/raw/main/Platforms/Windows/prepare_libffi.bat'
 
 
 name: ${{ parameters.SourceTag }}_$(Date:yyyyMMdd)$(Rev:.rr)

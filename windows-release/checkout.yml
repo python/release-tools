@@ -37,6 +37,24 @@ steps:
   condition: and(succeeded(), variables['SourceCommit'])
 
 - powershell: |
+    # 3.16 moved PCbuild and PC to Platforms\Windows.
+    # 3.14 and 3.15 use the old layout.
+    # TODO clean up when 3.15 is security-only.
+    if (Test-Path "Platforms\Windows\build.bat") {
+      $pcbuild = "Platforms\Windows"
+      $layout = "Platforms\Windows\layout"
+    } else {
+      $pcbuild = "PCbuild"
+      $layout = "PC\layout"
+    }
+    Write-Host "##vso[task.setvariable variable=PCbuildDir]$pcbuild"
+    Write-Host "##vso[task.setvariable variable=LayoutDir]$layout"
+    Write-Host "Setting PCbuildDir=$pcbuild, LayoutDir=$layout"
+  displayName: 'Find Windows build directories'
+  ${{ if and(parameters.Path, ne(parameters.Path, '.')) }}:
+    workingDirectory: ${{ parameters.Path }}
+
+- powershell: |
     if (-not (Test-Path "Misc\externals.spdx.json")) {
       "externals.spdx.json is missing - skipping SBOM"
       Write-Host "##vso[task.setvariable variable=SkipSBOM]1"

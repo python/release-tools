@@ -99,18 +99,31 @@ jobs:
       displayName: 'Generate msbuild.rsp'
 
     - powershell: |
-        & "$(msbuild)" cpython\PCbuild\tcl.vcxproj "@msbuild.rsp" /p:Platform=Win32 /p:tcltkDir="$(OutDir)\win32"
-        & "$(msbuild)" cpython\PCbuild\tk.vcxproj  "@msbuild.rsp" /p:Platform=Win32 /p:tcltkDir="$(OutDir)\win32"
+        # 3.16 moved PCbuild to Platforms\Windows.
+        # 3.14 and 3.15 use the old layout.
+        # TODO clean up when 3.15 is security-only.
+        if (Test-Path "cpython\Platforms\Windows\tcl.vcxproj") {
+          $dir = "cpython\Platforms\Windows"
+        } else {
+          $dir = "cpython\PCbuild"
+        }
+        Write-Host "##vso[task.setvariable variable=TclTkProjectDir]$dir"
+        Write-Host "Setting TclTkProjectDir=$dir"
+      displayName: 'Find Tcl/Tk project files'
+
+    - powershell: |
+        & "$(msbuild)" $(TclTkProjectDir)\tcl.vcxproj "@msbuild.rsp" /p:Platform=Win32 /p:tcltkDir="$(OutDir)\win32"
+        & "$(msbuild)" $(TclTkProjectDir)\tk.vcxproj  "@msbuild.rsp" /p:Platform=Win32 /p:tcltkDir="$(OutDir)\win32"
       displayName: 'Build for win32'
 
     - powershell: |
-        & "$(msbuild)" cpython\PCbuild\tcl.vcxproj "@msbuild.rsp" /p:Platform=x64 /p:tcltkDir="$(OutDir)\amd64"
-        & "$(msbuild)" cpython\PCbuild\tk.vcxproj  "@msbuild.rsp" /p:Platform=x64 /p:tcltkDir="$(OutDir)\amd64"
+        & "$(msbuild)" $(TclTkProjectDir)\tcl.vcxproj "@msbuild.rsp" /p:Platform=x64 /p:tcltkDir="$(OutDir)\amd64"
+        & "$(msbuild)" $(TclTkProjectDir)\tk.vcxproj  "@msbuild.rsp" /p:Platform=x64 /p:tcltkDir="$(OutDir)\amd64"
       displayName: 'Build for amd64'
 
     - powershell: |
-        & "$(msbuild)" cpython\PCbuild\tcl.vcxproj "@msbuild.rsp" /p:Platform=ARM64 /p:tcltkDir="$(OutDir)\arm64"
-        & "$(msbuild)" cpython\PCbuild\tk.vcxproj  "@msbuild.rsp" /p:Platform=ARM64 /p:tcltkDir="$(OutDir)\arm64"
+        & "$(msbuild)" $(TclTkProjectDir)\tcl.vcxproj "@msbuild.rsp" /p:Platform=ARM64 /p:tcltkDir="$(OutDir)\arm64"
+        & "$(msbuild)" $(TclTkProjectDir)\tk.vcxproj  "@msbuild.rsp" /p:Platform=ARM64 /p:tcltkDir="$(OutDir)\arm64"
       displayName: 'Build for arm64'
 
     - ${{ if ne(parameters.SigningCertificate, 'Unsigned') }}:

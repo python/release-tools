@@ -33,9 +33,12 @@ steps:
   displayName: 'Set Python command'
 
 - powershell: >
+    $layout_root = "${{ coalesce(parameters.LayoutSources, parameters.Sources) }}";
+    $layout = "$layout_root\Platforms\Windows\layout";
+    if (-not (Test-Path $layout)) { $layout = "$layout_root\PC\layout" };
     $layout_cmd = '&
     "$(Python)"
-    "{4}\PC\layout"
+    "{4}"
     -vv
     --source "{1}"
     --build "{0}"
@@ -48,7 +51,7 @@ steps:
     "${{ parameters.Sources }}",
     "${{ parameters.Temp }}",
     "${{ parameters.Docs}}",
-    "${{ coalesce(parameters.LayoutSources, parameters.Sources) }}");
+    $layout);
     Write-Host "##vso[task.setvariable variable=LayoutCmd]$layout_cmd";
     Write-Host "Setting LayoutCmd=$layout_cmd"
   displayName: 'Set LayoutCmd'
