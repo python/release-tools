@@ -252,7 +252,7 @@ class Tag:
         if proc.returncode != 0:
             error(f"Couldn't fetch the epoch of tag {self.gitname}")
         return datetime.datetime.fromtimestamp(
-            int(proc.stdout.decode().strip()), tz=datetime.timezone.utc
+            int(proc.stdout.decode().strip()), tz=datetime.UTC
         )
 
     @property
