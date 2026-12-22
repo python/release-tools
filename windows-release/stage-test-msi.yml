@@ -49,6 +49,22 @@ jobs:
     displayName: 'Find installer executable'
     workingDirectory: $(Build.BinariesDirectory)\msi
 
+  - powershell: |
+      # The agent image may already have this Python version installed for all
+      # users, and our MSIs would then install next to that copy, not into TargetDir.
+      $ver = [regex]::Match("$(SetupExeName)", '^python-(\d+\.\d+)').Groups[1].Value
+      $roots = @(
+          'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+          'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+      )
+      $found = Get-ItemProperty $roots -ErrorAction SilentlyContinue |
+          Where-Object { $_.DisplayName -like "Python $ver.*" -and $_.PSChildName -like '{*' }
+      foreach ($p in $found) {
+          Write-Host "Removing $($p.DisplayName)"
+          Start-Process msiexec -ArgumentList '/x', $p.PSChildName, '/qn', '/norestart' -Wait
+      }
+    displayName: 'Remove preinstalled Python of the same version'
+
   - script: >
       "$(SetupExe)"
       /passive
