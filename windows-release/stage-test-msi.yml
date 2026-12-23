@@ -1,3 +1,5 @@
+# TODO: Remove this file when 3.15 is security-only.
+
 parameters:
   DoFreethreaded: false
 
