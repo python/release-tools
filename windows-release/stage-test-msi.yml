@@ -1,3 +1,5 @@
+# TODO: Remove this file when 3.15 is security-only.
+
 parameters:
   DoFreethreaded: false
 
@@ -48,6 +50,25 @@ jobs:
       Write-Host "##vso[task.setvariable variable=SetupExeName]$($p.Name)"
     displayName: 'Find installer executable'
     workingDirectory: $(Build.BinariesDirectory)\msi
+
+  - powershell: |
+      # The agent image may already have this Python version installed for all
+      # users, and our MSIs would then install next to that copy, not into TargetDir.
+      $ver = [regex]::Match("$(SetupExeName)", '^python-(\d+\.\d+)').Groups[1].Value
+      $roots = @(
+          'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+          'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+      )
+      $found = Get-ItemProperty $roots -ErrorAction SilentlyContinue |
+          Where-Object { $_.DisplayName -like "Python $ver.*" -and $_.WindowsInstaller -eq 1 }
+      foreach ($p in $found) {
+          Write-Host "Removing $($p.DisplayName)"
+          $proc = Start-Process msiexec -ArgumentList '/x', $p.PSChildName, '/qn', '/norestart' -Wait -PassThru
+          if ($proc.ExitCode -notin 0, 1605, 3010) {
+              Write-Host "##vso[task.logissue type=warning]msiexec failed with exit code $($proc.ExitCode)"
+          }
+      }
+    displayName: 'Remove preinstalled Python of the same version'
 
   - script: >
       "$(SetupExe)"
