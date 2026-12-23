@@ -58,10 +58,13 @@ jobs:
           'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
       )
       $found = Get-ItemProperty $roots -ErrorAction SilentlyContinue |
-          Where-Object { $_.DisplayName -like "Python $ver.*" -and $_.PSChildName -like '{*' }
+          Where-Object { $_.DisplayName -like "Python $ver.*" -and $_.WindowsInstaller -eq 1 }
       foreach ($p in $found) {
           Write-Host "Removing $($p.DisplayName)"
-          Start-Process msiexec -ArgumentList '/x', $p.PSChildName, '/qn', '/norestart' -Wait
+          $proc = Start-Process msiexec -ArgumentList '/x', $p.PSChildName, '/qn', '/norestart' -Wait -PassThru
+          if ($proc.ExitCode -notin 0, 1605, 3010) {
+              Write-Host "##vso[task.logissue type=warning]msiexec failed with exit code $($proc.ExitCode)"
+          }
       }
     displayName: 'Remove preinstalled Python of the same version'
 
