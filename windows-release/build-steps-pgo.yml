@@ -10,7 +10,7 @@ steps:
   - template: ./acquire-vcruntime.yml
 
   - powershell: |
-      $d = (.\PCbuild\build.bat -V) | %{ if($_ -match '\s+(\w+):\s*(.+)\s*$') { @{$Matches[1] = $Matches[2];} }};
+      $d = (.\$(PCbuildDir)\build.bat -V) | %{ if($_ -match '\s+(\w+):\s*(.+)\s*$') { @{$Matches[1] = $Matches[2];} }};
       Write-Host "##vso[task.setvariable variable=VersionText]$($d.PythonVersion)"
       Write-Host "##vso[task.setvariable variable=VersionNumber]$($d.PythonVersionNumber)"
       Write-Host "##vso[task.setvariable variable=VersionHex]$($d.PythonVersionHex)"
@@ -22,7 +22,7 @@ steps:
 - ${{ if eq(parameters.PGInstrument, 'true') }}:
   - powershell: |
       $env:SigningCertificate = $null
-      .\PCbuild\build.bat -v -p $(Platform) -c PGInstrument $(ExtraOptions)
+      .\$(PCbuildDir)\build.bat -v -p $(Platform) -c PGInstrument $(ExtraOptions)
     displayName: 'Run build'
     env:
       IncludeUwp: true
@@ -100,7 +100,7 @@ steps:
 
   - powershell: |
       $env:SigningCertificate = $null
-      .\PCbuild\build.bat -v -p $(Platform) -c PGUpdate $(ExtraOptions)
+      .\$(PCbuildDir)\build.bat -v -p $(Platform) -c PGUpdate $(ExtraOptions)
     displayName: 'Run build with PGO'
     env:
       IncludeUwp: true
@@ -117,7 +117,7 @@ steps:
 
   - powershell: |
       $env:SigningCertificate = $null
-      $(_HostPython) PC\layout -vv -b "$(Build.BinariesDirectory)\bin" -t "$(Build.BinariesDirectory)\catalog" --catalog "${env:CAT}.cdf" --preset-default --arch $(Arch)
+      $(_HostPython) $(LayoutDir) -vv -b "$(Build.BinariesDirectory)\bin" -t "$(Build.BinariesDirectory)\catalog" --catalog "${env:CAT}.cdf" --preset-default --arch $(Arch)
       makecat "${env:CAT}.cdf"
       del "${env:CAT}.cdf"
       if (-not (Test-Path "${env:CAT}.cat")) {

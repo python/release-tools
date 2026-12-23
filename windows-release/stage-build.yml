@@ -364,27 +364,27 @@ jobs:
   steps:
   - template: ./checkout.yml
 
-  - script: PCbuild\get_externals.bat --no-openssl --no-libffi
+  - script: $(PCbuildDir)\get_externals.bat --no-openssl --no-libffi
     displayName: 'Get external dependencies'
 
   - task: MSBuild@1
     displayName: 'Copy Tcl/Tk lib for publish'
     inputs:
-      solution: PCbuild\tcltk.props
+      solution: $(PCbuildDir)\tcltk.props
       platform: x86
       msbuildArguments: /t:CopyTclTkLib /p:OutDir="$(Build.ArtifactStagingDirectory)\tcl_win32"
 
   - task: MSBuild@1
     displayName: 'Copy Tcl/Tk lib for publish'
     inputs:
-      solution: PCbuild\tcltk.props
+      solution: $(PCbuildDir)\tcltk.props
       platform: x64
       msbuildArguments: /t:CopyTclTkLib /p:OutDir="$(Build.ArtifactStagingDirectory)\tcl_amd64"
 
   - task: MSBuild@1
     displayName: 'Copy Tcl/Tk lib for publish'
     inputs:
-      solution: PCbuild\tcltk.props
+      solution: $(PCbuildDir)\tcltk.props
       platform: ARM64
       msbuildArguments: /t:CopyTclTkLib /p:OutDir="$(Build.ArtifactStagingDirectory)\tcl_arm64"
 
