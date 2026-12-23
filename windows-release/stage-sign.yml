@@ -38,7 +38,7 @@ jobs:
     - template: ./checkout.yml
 
     - powershell: |
-        $d = (.\PCbuild\build.bat -V) | %{ if($_ -match '\s+(\w+):\s*(.+)\s*$') { @{$Matches[1] = $Matches[2];} }};
+        $d = (.\$(PCbuildDir)\build.bat -V) | %{ if($_ -match '\s+(\w+):\s*(.+)\s*$') { @{$Matches[1] = $Matches[2];} }};
         $tag = git rev-parse --short HEAD
         $desc = "Python $($d.PythonVersion) ($tag)"
         Write-Host "##vso[task.setvariable variable=SigningDescription]$desc"

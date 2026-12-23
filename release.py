@@ -574,7 +574,7 @@ def bump(tag: Tag) -> None:
             "Doc/tutorial/stdlib.rst",
             "Doc/tutorial/stdlib2.rst",
             "Include/internal/pycore_magic_number.h",
-            "PC/pyconfig.h",
+            "Platforms/Windows/pyconfig.h",
             ".github/ISSUE_TEMPLATE/bug.yml",
             ".github/ISSUE_TEMPLATE/crash.yml",
             ".github/VULNERABILITY_REPORT.yml",
