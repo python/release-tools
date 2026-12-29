@@ -129,7 +129,7 @@ jobs:
     - ${{ if ne(parameters.SigningCertificate, 'Unsigned') }}:
       - template: sign-files.yml
         parameters:
-          Include: '-r *.dll'
+          Include: '*\bin\*.dll, *\lib\*\*.dll'
           WorkingDir: '$(OutDir)'
           SigningCertificate: ${{ parameters.SigningCertificate }}
 

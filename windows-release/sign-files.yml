@@ -119,6 +119,10 @@ steps:
         } else {
           $files = (dir ($env:INCLUDE -split ',').Trim() -File)
         }
+        if (-not $files) {
+          Write-Host "##[error]No files to sign matched '${env:INCLUDE}'"
+          exit 1
+        }
         if ($env:FILTER) {
           ($env:FILTER -split ';').Trim() -join "`n" | Out-File __filelist.txt -Encoding utf8
         } else {

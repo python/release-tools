@@ -100,7 +100,7 @@ jobs:
 
       - template: sign-files.yml
         parameters:
-          Include: '-r *.dll'
+          Include: '*\*.dll'
           WorkingDir: '$(Pipeline.Workspace)\unsigned'
           SigningCertificate: ${{ parameters.SigningCertificate }}
 
