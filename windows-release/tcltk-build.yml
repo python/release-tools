@@ -130,6 +130,7 @@ jobs:
       - template: sign-files.yml
         parameters:
           Include: '*\bin\*.dll, *\lib\*\*.dll'
+          Filter: '**/*.dll'
           WorkingDir: '$(OutDir)'
           SigningCertificate: ${{ parameters.SigningCertificate }}
 

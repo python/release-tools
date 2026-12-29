@@ -101,6 +101,7 @@ jobs:
       - template: sign-files.yml
         parameters:
           Include: '*\*.dll'
+          Filter: '**/*.dll'
           WorkingDir: '$(Pipeline.Workspace)\unsigned'
           SigningCertificate: ${{ parameters.SigningCertificate }}
 
