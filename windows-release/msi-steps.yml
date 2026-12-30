@@ -3,6 +3,9 @@ parameters:
   DoFreethreaded: false
   SigningCertificate: ''
   Artifacts: []
+  Bundles: []
+  # Pipeline artifact to publish the installers to
+  MsiArtifact: msi
 
 steps:
   - template: ./checkout.yml
@@ -165,7 +168,7 @@ steps:
         **\*.spdx.json
 
   - publish: '$(Build.ArtifactStagingDirectory)\msi'
-    artifact: msi
+    artifact: ${{ parameters.MsiArtifact }}
     displayName: 'Publish MSI'
 
   - task: PublishBuildArtifacts@1
