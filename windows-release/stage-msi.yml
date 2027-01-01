@@ -5,9 +5,28 @@ parameters:
   SigningCertificate: ''
   Post315OutputDir: false
 
+  # The launcher is built once by the Make_MSI_launcher job. Each bundle is then
+  # built by its own job, in parallel, and the Make_MSI job combines them into
+  # the single 'msi' artifact used by tests and publishing.
+  Bundles:
+  - bundle: win32
+    Platform: x86
+    PythonForBuild: $(Build.BinariesDirectory)\win32
+    TclTkArtifact: tcltk_lib_win32
+  - bundle: amd64
+    Platform: x64
+    PythonForBuild: $(Build.BinariesDirectory)\amd64
+    TclTkArtifact: tcltk_lib_amd64
+  - bundle: arm64
+    Platform: ARM64
+    PythonForBuild: $(Build.BinariesDirectory)\win32
+    TclTkArtifact: tcltk_lib_arm64
+
 jobs:
-- job: Make_MSI
-  displayName: Make MSI
+# All bundles must embed the same launcher.msi, because each build of it gets a
+# new ProductCode, so build it once here for the bundle jobs to download.
+- job: Make_MSI_launcher
+  displayName: Make MSI launcher
 
   variables:
   - ${{ if eq(parameters.SigningCertificate, 'PythonSoftwareFoundation') }}:
@@ -20,6 +39,9 @@ jobs:
     value: https://www.python.org/ftp/python/{version}/{arch}{releasename}/{msi}
   - name: Py_OutDir
     value: $(Build.BinariesDirectory)
+  # SBOMs are created for the installers, not the launcher
+  - name: SkipSBOM
+    value: 1
 
   workspace:
     clean: all
@@ -28,69 +50,118 @@ jobs:
   - template: msi-steps.yml
     parameters:
       BuildToPackage: ${{ parameters.BuildToPackage }}
-      DoFreethreaded: ${{ parameters.DoFreethreaded }}
       SigningCertificate: ${{ parameters.SigningCertificate }}
+      MsiArtifact: msi_launcher
+      # The launcher includes pyshellext.dll from each architecture
       Artifacts:
-      - artifact: doc
-        target: $(Build.SourcesDirectory)\Doc\build
       - artifact: bin_win32
         target: $(Build.BinariesDirectory)\win32
-      - artifact: bin_win32_d
-        target: $(Build.BinariesDirectory)\win32
-      - artifact: tcltk_lib_win32
       - artifact: bin_amd64
         target: $(Build.BinariesDirectory)\amd64
-      - artifact: bin_amd64_d
-        target: $(Build.BinariesDirectory)\amd64
-      - artifact: tcltk_lib_amd64
       - ${{ if eq(parameters.DoARM64, 'true') }}:
         - artifact: bin_arm64
           target: $(Build.BinariesDirectory)\arm64
-        - artifact: bin_arm64_d
-          target: $(Build.BinariesDirectory)\arm64
-        - artifact: tcltk_lib_arm64
-      # Freethreaded binaries copy into the same target directory, but files
-      # are not overwritten.
-      - ${{ if eq(parameters.DoFreethreaded, 'true') }}:
-        - ${{ if eq(parameters.Post315OutputDir, 'true') }}:
-          - artifact: bin_win32_t
-            target: $(Build.BinariesDirectory)\win32t
-          - artifact: bin_win32_td
-            target: $(Build.BinariesDirectory)\win32t
-          - artifact: bin_amd64_t
-            target: $(Build.BinariesDirectory)\amd64t
-          - artifact: bin_amd64_td
-            target: $(Build.BinariesDirectory)\amd64t
-          - ${{ if eq(parameters.DoARM64, 'true') }}:
-            - artifact: bin_arm64_t
-              target: $(Build.BinariesDirectory)\arm64t
-            - artifact: bin_arm64_td
-              target: $(Build.BinariesDirectory)\arm64t
-        - ${{ else }}:
-          - artifact: bin_win32_t
+
+- ${{ each b in parameters.Bundles }}:
+  - ${{ if or(ne(b.bundle, 'arm64'), eq(parameters.DoARM64, 'true')) }}:
+    - job: Make_MSI_${{ b.bundle }}
+      displayName: Make MSI ${{ b.bundle }}
+      dependsOn: Make_MSI_launcher
+
+      variables:
+      - ${{ if eq(parameters.SigningCertificate, 'PythonSoftwareFoundation') }}:
+        - group: CPythonSign
+      - ${{ if eq(parameters.SigningCertificate, 'TestSign') }}:
+        - group: CPythonTestSign
+      - name: ReleaseUri
+        value: http://www.python.org/{arch}
+      - name: DownloadUrl
+        value: https://www.python.org/ftp/python/{version}/{arch}{releasename}/{msi}
+      - name: Py_OutDir
+        value: $(Build.BinariesDirectory)
+
+      workspace:
+        clean: all
+
+      steps:
+      - template: msi-steps.yml
+        parameters:
+          BuildToPackage: ${{ parameters.BuildToPackage }}
+          DoFreethreaded: ${{ parameters.DoFreethreaded }}
+          SigningCertificate: ${{ parameters.SigningCertificate }}
+          Artifacts:
+          - artifact: doc
+            target: $(Build.SourcesDirectory)\Doc\build
+          - artifact: bin_win32
             target: $(Build.BinariesDirectory)\win32
-          - artifact: bin_win32_td
+          - artifact: bin_win32_d
             target: $(Build.BinariesDirectory)\win32
-          - artifact: bin_amd64_t
+          - artifact: tcltk_lib_win32
+          - artifact: bin_amd64
             target: $(Build.BinariesDirectory)\amd64
-          - artifact: bin_amd64_td
+          - artifact: bin_amd64_d
             target: $(Build.BinariesDirectory)\amd64
+          - artifact: tcltk_lib_amd64
           - ${{ if eq(parameters.DoARM64, 'true') }}:
-            - artifact: bin_arm64_t
+            - artifact: bin_arm64
               target: $(Build.BinariesDirectory)\arm64
-            - artifact: bin_arm64_td
+            - artifact: bin_arm64_d
               target: $(Build.BinariesDirectory)\arm64
-      Bundles:
-      - bundle: win32
-        Platform: x86
-        PythonForBuild: $(Build.BinariesDirectory)\win32
-        TclTkArtifact: tcltk_lib_win32
-      - bundle: amd64
-        Platform: x64
-        PythonForBuild: $(Build.BinariesDirectory)\amd64
-        TclTkArtifact: tcltk_lib_amd64
-      - ${{ if eq(parameters.DoARM64, 'true') }}:
-        - bundle: arm64
-          Platform: ARM64
-          PythonForBuild: $(Build.BinariesDirectory)\win32
-          TclTkArtifact: tcltk_lib_arm64
+            - artifact: tcltk_lib_arm64
+          # Freethreaded binaries copy into the same target directory, but files
+          # are not overwritten.
+          - ${{ if eq(parameters.DoFreethreaded, 'true') }}:
+            - ${{ if eq(parameters.Post315OutputDir, 'true') }}:
+              - artifact: bin_win32_t
+                target: $(Build.BinariesDirectory)\win32t
+              - artifact: bin_win32_td
+                target: $(Build.BinariesDirectory)\win32t
+              - artifact: bin_amd64_t
+                target: $(Build.BinariesDirectory)\amd64t
+              - artifact: bin_amd64_td
+                target: $(Build.BinariesDirectory)\amd64t
+              - ${{ if eq(parameters.DoARM64, 'true') }}:
+                - artifact: bin_arm64_t
+                  target: $(Build.BinariesDirectory)\arm64t
+                - artifact: bin_arm64_td
+                  target: $(Build.BinariesDirectory)\arm64t
+            - ${{ else }}:
+              - artifact: bin_win32_t
+                target: $(Build.BinariesDirectory)\win32
+              - artifact: bin_win32_td
+                target: $(Build.BinariesDirectory)\win32
+              - artifact: bin_amd64_t
+                target: $(Build.BinariesDirectory)\amd64
+              - artifact: bin_amd64_td
+                target: $(Build.BinariesDirectory)\amd64
+              - ${{ if eq(parameters.DoARM64, 'true') }}:
+                - artifact: bin_arm64_t
+                  target: $(Build.BinariesDirectory)\arm64
+                - artifact: bin_arm64_td
+                  target: $(Build.BinariesDirectory)\arm64
+          MsiArtifact: msi_${{ b.bundle }}
+          Bundles:
+          - ${{ b }}
+
+- job: Make_MSI
+  displayName: Collect MSI
+  dependsOn:
+  - ${{ each b in parameters.Bundles }}:
+    - ${{ if or(ne(b.bundle, 'arm64'), eq(parameters.DoARM64, 'true')) }}:
+      - Make_MSI_${{ b.bundle }}
+
+  steps:
+  - checkout: none
+
+  - ${{ each b in parameters.Bundles }}:
+    - ${{ if or(ne(b.bundle, 'arm64'), eq(parameters.DoARM64, 'true')) }}:
+      - task: DownloadPipelineArtifact@2
+        displayName: 'Download artifact: msi_${{ b.bundle }}'
+        inputs:
+          buildType: current
+          artifact: msi_${{ b.bundle }}
+          targetPath: $(Build.ArtifactStagingDirectory)\msi
+
+  - publish: '$(Build.ArtifactStagingDirectory)\msi'
+    artifact: msi
+    displayName: 'Publish MSI'

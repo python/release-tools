@@ -3,6 +3,9 @@ parameters:
   DoFreethreaded: false
   SigningCertificate: ''
   Artifacts: []
+  Bundles: []
+  # Pipeline artifact to publish the installers to
+  MsiArtifact: msi
 
 steps:
   - template: ./checkout.yml
@@ -88,17 +91,36 @@ steps:
         SignCommand: $(SignCommand)
         ResponseFile: $(ResponseFile)
 
-  - script: |
-      %MSBUILD% Tools\msi\launcher\launcher.wixproj "@$(ResponseFile)"
-    displayName: 'Build launcher installer'
-    env:
-      Platform: x86
-      # Only need the variable here for msi.props to detect
-      SigningCertificate: ${{ parameters.SigningCertificate }}
-      ${{ if parameters.SigningCertificate }}:
-        AZURE_TENANT_ID: $(TrustedSigningTenantId)
-        AZURE_CLIENT_ID: $(TrustedSigningClientId)
-        AZURE_CLIENT_SECRET: $(TrustedSigningClientSecret)
+  # The bundles embed the launcher from win32\en-us, so they must all use the
+  # same launcher.msi: each build of it gets a new ProductCode. A job with no
+  # bundles builds and publishes it, and the bundle jobs download it.
+  - ${{ if eq(length(parameters.Bundles), 0) }}:
+    - script: |
+        %MSBUILD% Tools\msi\launcher\launcher.wixproj "@$(ResponseFile)"
+      displayName: 'Build launcher installer'
+      env:
+        Platform: x86
+        # Only need the variable here for msi.props to detect
+        SigningCertificate: ${{ parameters.SigningCertificate }}
+        ${{ if parameters.SigningCertificate }}:
+          AZURE_TENANT_ID: $(TrustedSigningTenantId)
+          AZURE_CLIENT_ID: $(TrustedSigningClientId)
+          AZURE_CLIENT_SECRET: $(TrustedSigningClientSecret)
+
+    - task: CopyFiles@2
+      displayName: 'Assemble artifact: ${{ parameters.MsiArtifact }}'
+      inputs:
+        sourceFolder: $(Build.BinariesDirectory)\win32\en-us
+        targetFolder: $(Build.ArtifactStagingDirectory)\msi
+        contents: launcher.msi
+
+  - ${{ else }}:
+    - task: DownloadPipelineArtifact@2
+      displayName: 'Download artifact: msi_launcher'
+      inputs:
+        buildType: current
+        artifact: msi_launcher
+        targetPath: $(Build.BinariesDirectory)\win32\en-us
 
   - ${{ each b in parameters.Bundles }}:
     - script: |
@@ -140,6 +162,7 @@ steps:
       git clone $(Build.Repository.Uri) -b $(Build.SourceBranchName) --single-branch --no-checkout "$(Pipeline.Workspace)\release-tools"
       git -C "$(Pipeline.Workspace)\release-tools" checkout $(Build.SourceVersion)
     displayName: 'Clone the python/release-tools repository'
+    condition: and(succeeded(), not(variables['SkipSBOM']))
 
   - powershell: >
       & $(${env:Python}.Trim('"'))
@@ -165,7 +188,7 @@ steps:
         **\*.spdx.json
 
   - publish: '$(Build.ArtifactStagingDirectory)\msi'
-    artifact: msi
+    artifact: ${{ parameters.MsiArtifact }}
     displayName: 'Publish MSI'
 
   - task: PublishBuildArtifacts@1
