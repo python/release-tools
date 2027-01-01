@@ -35,12 +35,6 @@ steps:
       artifact: instrumented_bin_$(Name)
       displayName: 'Publish binaries for profiling'
 
-    - powershell: |
-        if ((Test-Path Python\frozen_modules) -and (Test-Path Python\deepfreeze)) {
-            move Python\frozen_modules, Python\deepfreeze PCbuild\obj\
-        }
-      displayName: 'Preserve frozen_modules'
-
     - publish: '$(Build.SourcesDirectory)\PCbuild\obj'
       artifact: instrumented_obj_$(Name)
       displayName: 'Download artifact: instrumented_obj_$(Name)'
@@ -88,15 +82,6 @@ steps:
         buildType: current
         artifact: instrumented_obj_$(Name)
         targetPath: '$(Build.SourcesDirectory)\PCbuild\obj'
-
-    - powershell: |
-        if (Test-Path PCbuild\obj\frozen_modules) {
-            copy -force -r PCbuild\obj\frozen_modules\* (mkdir -Force Python\frozen_modules)
-        }
-        if (Test-Path PCbuild\obj\deepfreeze) {
-            copy -force -r PCbuild\obj\deepfreeze\* (mkdir -Force Python\deepfreeze)
-        }
-      displayName: 'Restore frozen_modules'
 
   - powershell: |
       $env:SigningCertificate = $null
