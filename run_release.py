@@ -17,6 +17,7 @@ import re
 import shelve
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1162,29 +1163,41 @@ def purge_the_cdn(db: ReleaseShelf) -> None:
         "https://www.python.org/downloads/windows/",
         "https://www.python.org/downloads/macos/",
     ]
-    # Purge the source URLs and their associated metadata files.
-    source_urls = [
-        f"https://www.python.org/ftp/python/{normalized_release}/Python-{db['release']}.tgz",
-        f"https://www.python.org/ftp/python/{normalized_release}/Python-{db['release']}.tar.xz",
-    ]
-    for source_url in source_urls:
-        urls.extend(
-            [
-                f"{source_url}",
-                f"{source_url}.asc",
-                f"{source_url}.crt",
-                f"{source_url}.sig",
-                f"{source_url}.sigstore",
-                f"{source_url}.spdx.json",
-            ]
+    # Purge every file in the release folder: a 404 can be cached
+    # for any artifact requested before it was uploaded.
+    destination = f"/srv/www.python.org/ftp/python/{normalized_release}"
+    with paramiko.SSHClient() as client:
+        client.load_system_host_keys()
+        client.set_missing_host_key_policy(paramiko.RejectPolicy)
+        client.connect(
+            DOWNLOADS_SERVER,
+            port=22,
+            username=db["ssh_user"],
+            key_filename=db["ssh_key"],
         )
+        with client.open_sftp() as ftp_client:
+            # Recurse into subdirectories, purging both files and directories.
+            subdirs = [""]
+            while subdirs:
+                subdir = subdirs.pop(0)
+                entries = ftp_client.listdir_attr(f"{destination}/{subdir}")
+                for entry in sorted(entries, key=lambda entry: entry.filename):
+                    path = f"{subdir}{entry.filename}"
+                    if entry.st_mode is not None and stat.S_ISDIR(entry.st_mode):
+                        path += "/"
+                        subdirs.append(path)
+                    urls.append(
+                        f"https://www.python.org/ftp/python/{normalized_release}/{path}"
+                    )
 
-    for url in urls:
-        req = urllib.request.Request(url=url, headers=headers, method="PURGE")
-        # try:
-        response = urllib.request.urlopen(req)
-        if response.code != 200:
-            raise RuntimeError("Failed to purge the python.org/downloads CDN")
+    with alive_bar(len(urls)) as progress:
+        for url in urls:
+            req = urllib.request.Request(url=url, headers=headers, method="PURGE")
+            # try:
+            response = urllib.request.urlopen(req)
+            if response.code != 200:
+                raise RuntimeError("Failed to purge the python.org/downloads CDN")
+            progress()
 
 
 def announce_release(db: ReleaseShelf) -> None:
