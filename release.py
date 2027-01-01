@@ -80,6 +80,11 @@ class ReleaseShelf(Protocol):
     def get(self, key: Literal["release"], default: Tag | None = None) -> Tag: ...
 
     @overload
+    def get(
+        self, key: Literal["windows_build_id"], default: int | None = None
+    ) -> int | None: ...
+
+    @overload
     def __getitem__(self, key: Literal["finished"]) -> bool: ...
 
     @overload
@@ -108,6 +113,9 @@ class ReleaseShelf(Protocol):
 
     @overload
     def __getitem__(self, key: Literal["release"]) -> Tag: ...
+
+    @overload
+    def __getitem__(self, key: Literal["windows_build_id"]) -> int | None: ...
 
     @overload
     def __setitem__(self, key: Literal["finished"], value: bool) -> None: ...
@@ -140,6 +148,11 @@ class ReleaseShelf(Protocol):
 
     @overload
     def __setitem__(self, key: Literal["release"], value: Tag) -> None: ...
+
+    @overload
+    def __setitem__(
+        self, key: Literal["windows_build_id"], value: int | None
+    ) -> None: ...
 
 
 @dataclass
