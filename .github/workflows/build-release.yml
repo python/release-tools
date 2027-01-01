@@ -199,6 +199,30 @@ jobs:
         with:
           name: source
 
+      - name: "Install dependencies for testing"
+        run: |
+          sudo apt-get update
+          sudo apt-get -yq install \
+              build-essential \
+              pkg-config \
+              libb2-dev \
+              libbz2-dev \
+              libffi-dev \
+              libgdbm-dev \
+              libgdbm-compat-dev \
+              liblzma-dev \
+              libmpdec-dev \
+              libncurses5-dev \
+              libreadline6-dev \
+              libsqlite3-dev \
+              libssl-dev \
+              libzstd-dev \
+              lzma \
+              tk-dev \
+              uuid-dev \
+              xvfb \
+              zlib1g-dev
+
       - name: "Test Python source tarballs"
         run: |
           mkdir -p ./tmp/installation/
@@ -212,7 +236,7 @@ jobs:
           make install -j
 
           cd ../installation
-          ./bin/python3 -m test -uall -j4
+          xvfb-run ./bin/python3 -m test -uall -j4
 
   test-docs:
     runs-on: ubuntu-26.04
